@@ -1,25 +1,31 @@
 {
-  "status": "pilot_candidate",
+  "status": "selected_phase3",
+  "selected_utc": "2026-11-29",
+  "selection": "docs/EVALUATION.md section 6 rule applied to idbench val (results/phase3, uxeval.select_model)",
   "model": {
-    "repository": "ibm-granite/granite-4.2-3b-GGUF",
-    "revision": "c40945d71cd90f249a56985e8155551a9188dc30",
-    "file": "granite-4.2-3b-Q4_K_M.gguf",
-    "size_bytes": 2244011552,
-    "sha256": "e0406663965846ae22a403456eb826ccce5f450840491f71952f18a7cb78e7d5"
+    "repository": "Qwen/Qwen3-4B-GGUF",
+    "revision": "bc640142c66e1fdd12af0bd68f40445458f3869b",
+    "file": "Qwen3-4B-Q4_K_M.gguf",
+    "size_bytes": 2497280256,
+    "sha256": "7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5",
+    "license": "apache-2.0 (Hugging Face repository tag)"
   },
   "runtime": {
     "repository": "ggml-org/llama.cpp",
-    "release": "b12414",
-    "archive": "llama-b12414-bin-win-cpu-x64.zip",
-    "sha256": "bbd666b4fe357053f4105b69b815a26f8223cfdbf7b2b4a9042b2fee979575a3"
+    "release": "b12843",
+    "archive": "llama-b12843-bin-win-cpu-x64.zip",
+    "sha256": "53cc9a5e7a796398a86b0665ff07a360735ad070ee13e4fdd69f68950ff1b44c",
+    "pilot_archive_linux": "llama-b12843-bin-ubuntu-x64.tar.gz",
+    "pilot_sha256_linux": "742c6c06c363a6f58812d3bef9862a98d3c204ee167cc22edfaa9b1b9e9d386f"
   },
   "serving": {
-    "host": "127.0.0.1",
-    "port": 18089,
     "context_tokens": 4096,
     "threads": 4,
     "parallel_requests": 1,
-    "minimum_free_ram_gib": 8,
-    "reasoning": "off"
+    "reasoning": "off",
+    "temperature": 0.0,
+    "max_tokens": 32,
+    "minimum_free_ram_gib": 6,
+    "minimum_free_ram_note": "not measured on Windows; Qwen3-4B Q4_K_M file is 2.50 GB"
   }
 }

@@ -1,0 +1,159 @@
+{
+ "table": [
+  {
+   "model": "gemma-4-e4b-q4_0",
+   "n": 23,
+   "accuracy": 20,
+   "wrong_pick": 3,
+   "score": 0.6086956521739131,
+   "median_s": 5.602,
+   "bytes": 5154941280,
+   "excluded": [],
+   "within_one_item_of_best": true
+  },
+  {
+   "model": "qwen3-4b-q4km",
+   "n": 23,
+   "accuracy": 20,
+   "wrong_pick": 3,
+   "score": 0.6086956521739131,
+   "median_s": 6.004,
+   "bytes": 2497280256,
+   "excluded": [],
+   "within_one_item_of_best": true
+  },
+  {
+   "model": "qwen3-8b-q4km",
+   "n": 23,
+   "accuracy": 20,
+   "wrong_pick": 3,
+   "score": 0.6086956521739131,
+   "median_s": 10.709,
+   "bytes": 5027783488,
+   "excluded": [],
+   "within_one_item_of_best": true
+  },
+  {
+   "model": "granite-4.2-8b-q4km",
+   "n": 23,
+   "accuracy": 19,
+   "wrong_pick": 3,
+   "score": 0.5652173913043479,
+   "median_s": 11.524,
+   "bytes": 5347917952,
+   "excluded": [],
+   "within_one_item_of_best": true
+  },
+  {
+   "model": "granite-4.2-3b-q4km",
+   "n": 23,
+   "accuracy": 15,
+   "wrong_pick": 3,
+   "score": 0.391304347826087,
+   "median_s": 4.655,
+   "bytes": 2244011552,
+   "excluded": [],
+   "within_one_item_of_best": false
+  }
+ ],
+ "chosen": "qwen3-4b-q4km",
+ "wrong_picks": {
+  "gemma-4-e4b-q4_0": [
+   "val-ambiguous-01",
+   "val-ambiguous-02",
+   "val-ambiguous-05"
+  ],
+  "granite-4.2-3b-q4km": [
+   "val-ambiguous-01",
+   "val-ambiguous-02",
+   "val-ambiguous-05"
+  ],
+  "granite-4.2-8b-q4km": [
+   "val-ambiguous-01",
+   "val-ambiguous-02",
+   "val-ambiguous-05"
+  ],
+  "qwen3-4b-q4km": [
+   "val-ambiguous-01",
+   "val-ambiguous-02",
+   "val-ambiguous-05"
+  ],
+  "qwen3-8b-q4km": [
+   "val-ambiguous-01",
+   "val-ambiguous-02",
+   "val-ambiguous-05"
+  ]
+ },
+ "experiment_by_group": {
+  "gemma-4-e4b-q4_0": {
+   "negative": [
+    9,
+    10
+   ],
+   "neutral": [
+    9,
+    10
+   ],
+   "positive": [
+    10,
+    10
+   ]
+  },
+  "granite-4.2-3b-q4km": {
+   "negative": [
+    0,
+    10
+   ],
+   "neutral": [
+    2,
+    10
+   ],
+   "positive": [
+    0,
+    10
+   ]
+  },
+  "granite-4.2-8b-q4km": {
+   "negative": [
+    9,
+    10
+   ],
+   "neutral": [
+    10,
+    10
+   ],
+   "positive": [
+    10,
+    10
+   ]
+  },
+  "qwen3-4b-q4km": {
+   "negative": [
+    10,
+    10
+   ],
+   "neutral": [
+    10,
+    10
+   ],
+   "positive": [
+    10,
+    10
+   ]
+  },
+  "qwen3-8b-q4km": {
+   "negative": [
+    10,
+    10
+   ],
+   "neutral": [
+    10,
+    10
+   ],
+   "positive": [
+    10,
+    10
+   ]
+  }
+ }
+}
