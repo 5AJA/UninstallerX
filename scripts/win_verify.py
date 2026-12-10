@@ -83,6 +83,19 @@ def csc() -> str | None:
     return found[-1] if found else None
 
 
+def windows_version() -> dict[str, object] | None:
+    if not hasattr(sys, "getwindowsversion"):
+        return None
+    version = sys.getwindowsversion()
+    return {
+        "major": version.major,
+        "minor": version.minor,
+        "build": version.build,
+        "platform": version.platform,
+        "service_pack": version.service_pack,
+    }
+
+
 def build_exe(out: Path, product: str, company: str, body: str) -> Path:
     compiler = csc()
     assert compiler, "no C# compiler (csc.exe) on this Windows image"
@@ -648,7 +661,7 @@ def main() -> int:
     b2c(host, args.out)
     b3(host)
     failed = [r for r in RESULTS if r["ok"] is False]
-    summary = {"python": sys.version, "windows": sys.getwindowsversion()._asdict() if hasattr(sys, "getwindowsversion") else None,
+    summary = {"python": sys.version, "windows": windows_version(),
                "csc": csc(), "passed": sum(r["ok"] is True for r in RESULTS), "failed": len(failed),
                "skipped": sum(r["ok"] is None for r in RESULTS), "checks": RESULTS}
     (args.out / "verify.json").write_text(json.dumps(summary, indent=1, ensure_ascii=False, default=str), encoding="utf-8")

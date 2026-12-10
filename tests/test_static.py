@@ -14,7 +14,9 @@ import symtable
 import unittest
 from pathlib import Path
 
-BUILTINS = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "WindowsError"}
+# Python 3.14 exposes this compiler-generated name for conditional annotation scopes in symtable.
+BUILTINS = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "WindowsError",
+                                   "__conditional_annotations__"}
 
 
 def classes_of(tree):

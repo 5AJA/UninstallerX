@@ -15,6 +15,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,12 +34,16 @@ class Manifest:
     context_tokens: int
     threads: int
     minimum_free_ram_gib: float
+    max_tokens: int = 32
+    max_model_seconds: float = 600.0
 
     @staticmethod
     def load(path: Path) -> "Manifest":
         m = json.loads(path.read_text(encoding="utf-8"))
-        return Manifest(m["model"]["file"], m["model"]["sha256"].lower(), int(m["serving"]["context_tokens"]),
-                        int(m["serving"]["threads"]), float(m["serving"].get("minimum_free_ram_gib", 0)))
+        serving = m["serving"]
+        return Manifest(m["model"]["file"], m["model"]["sha256"].lower(), int(serving["context_tokens"]),
+                        int(serving["threads"]), float(serving.get("minimum_free_ram_gib", 0)),
+                        int(serving.get("max_tokens", 32)), float(serving.get("max_model_seconds", 600)))
 
 
 def sha256_file(path: Path) -> str:
@@ -67,6 +72,8 @@ class ManagedServer:
         return f"http://127.0.0.1:{self.port}"
 
     def start(self, timeout_s: float = 300.0, log: Path | None = None) -> None:
+        if self.proc is not None and self.proc.poll() is None:
+            raise RuntimeError_("model server is already running")
         if not self.server_exe.is_file() or not self.model.is_file():
             raise RuntimeError_("model runtime or model file is missing")
         if self.verify and sha256_file(self.model) != self.manifest.model_sha256:
@@ -76,28 +83,36 @@ class ManagedServer:
                 "-t", str(self.manifest.threads), "-np", "1", "--host", "127.0.0.1", "--port", str(self.port),
                 "--no-webui", "--reasoning", "off", "--api-key", self.api_key]
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        out = log.open("ab") if log else subprocess.DEVNULL
-        self.proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                     creationflags=flags, cwd=str(self.server_exe.parent))
+        # Popen duplicates the handle for its child before returning. The parent
+        # must close its copy on both success and launch failure.
+        with (log.open("ab") if log else nullcontext(subprocess.DEVNULL)) as out:
+            self.proc = subprocess.Popen(args, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                         creationflags=flags, cwd=str(self.server_exe.parent))
         deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self.proc.poll() is not None:
-                raise RuntimeError_(f"model server exited with code {self.proc.returncode}")
-            try:
-                with LOCAL.open(self.url + "/health", timeout=2) as r:
-                    ready = r.status == 200
-            except (urllib.error.URLError, OSError):
-                ready = False
-            if ready:
-                # Another local program can take the port if the server fails to bind it and answer in its place.
-                # The answer counts only while our own server process is still running.
-                time.sleep(0.2)
+        try:
+            while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
                     raise RuntimeError_(f"model server exited with code {self.proc.returncode}")
-                return
-            time.sleep(0.5)
-        self.stop()
-        raise RuntimeError_("model server did not become ready in time")
+                try:
+                    with LOCAL.open(self.url + "/health", timeout=2) as r:
+                        ready = r.status == 200
+                except (urllib.error.URLError, OSError):
+                    ready = False
+                if ready:
+                    # Another local program can take the port if the server fails to bind it and answer in its place.
+                    # The answer counts only while our own server process is still running.
+                    time.sleep(0.2)
+                    if self.proc.poll() is not None:
+                        raise RuntimeError_(f"model server exited with code {self.proc.returncode}")
+                    return
+                time.sleep(0.5)
+            raise RuntimeError_("model server did not become ready in time")
+        except BaseException:
+            try:
+                self.stop()
+            except Exception:
+                pass
+            raise
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:

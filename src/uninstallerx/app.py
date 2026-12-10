@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import sys
+import tempfile
 import threading
+import time
 import traceback
 import uuid
 from collections.abc import Callable
@@ -41,9 +44,11 @@ def log_error(root: Path, text: str) -> Path | None:
     try:
         folder = root / ".local" / "logs"
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"error-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.log"
-        path.write_text(text, encoding="utf-8")
-        return path
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=f"error-{stamp}-",
+                                         suffix=".log", dir=folder, delete=False) as fh:
+            fh.write(text)
+            return Path(fh.name)
     except OSError:
         return None
 
@@ -61,6 +66,17 @@ class LazyChooser:
         self.chooser = None
         self.note: str | None = None
         self.tried = False
+        self.last_call: dict | None = None
+        self._model_started_at: float | None = None
+        self._model_deadline: float | None = None
+        self._model_stopped_at: float | None = None
+        self._model_budget_seconds = 600.0
+
+    @property
+    def model_active_seconds(self) -> float:
+        if self._model_started_at is None:
+            return 0.0
+        return round((self._model_stopped_at or time.monotonic()) - self._model_started_at, 3)
 
     def _start(self) -> None:
         self.tried = True
@@ -70,33 +86,64 @@ class LazyChooser:
         try:
             manifest = Manifest.load(manifest_path)
             release = json.loads(manifest_path.read_text(encoding="utf-8"))["runtime"]["release"]
-        except (OSError, KeyError, ValueError) as exc:
+        except (OSError, KeyError, TypeError, ValueError) as exc:
             self.note = f"Local model not configured ({type(exc).__name__}); only exact app names are recognized."
             return
         model = self.root / ".local" / "models" / Path(manifest.model_file).stem / manifest.model_file
         exe = "llama-server.exe" if sys.platform == "win32" else "llama-server"
         server = ManagedServer(self.root / ".local" / "runtime" / f"llama-{release}-cpu" / exe, model, manifest)
         self.progress("Starting the local model (this can take a minute)...")
+        self._model_budget_seconds = manifest.max_model_seconds
+        self._model_started_at = time.monotonic()
+        self._model_deadline = self._model_started_at + manifest.max_model_seconds
         try:
             (self.root / ".local").mkdir(parents=True, exist_ok=True)
-            server.start(log=self.root / ".local" / "model-server.log")
+            server.start(timeout_s=min(300.0, manifest.max_model_seconds),
+                         log=self.root / ".local" / "model-server.log")
         except (RuntimeError_, OSError) as exc:
+            self._model_stopped_at = time.monotonic()
+            try:
+                server.stop()
+            except Exception:
+                pass
             self.note = f"Local model unavailable ({exc}); only exact app names are recognized."
             return
         self.server = server
-        self.chooser = LlamaChooser(server.url, api_key=server.api_key)
+        self.chooser = LlamaChooser(server.url, api_key=server.api_key, max_tokens=manifest.max_tokens)
 
     def choose(self, request: str, options: list[dict]) -> str | None:
+        self.last_call = None
         if not self.tried:
             self._start()
         if self.chooser is None:
             return None
+        remaining = (self._model_deadline or 0.0) - time.monotonic()
+        if remaining <= 0:
+            self.note = f"The local model's {self._model_budget_seconds:g}-second compute budget was exhausted."
+            self.close()
+            return None
         self.progress("The local model is matching the name...")
-        return self.chooser.choose(request, options)
+        self.chooser.timeout_s = min(120.0, remaining)
+        try:
+            choice = self.chooser.choose(request, options)
+        finally:
+            self.last_call = self.chooser.last_call
+        if time.monotonic() >= (self._model_deadline or 0.0):
+            self.note = f"The local model's {self._model_budget_seconds:g}-second compute budget was exhausted."
+            self.close()
+            return None
+        return choice
 
     def close(self) -> None:
         if self.server is not None:
-            self.server.stop()
+            try:
+                self.server.stop()
+            except Exception as exc:
+                # Model shutdown is a resource problem, but it must not turn a
+                # valid identification into a tool error before approval.
+                self.note = f"Local model cleanup failed ({type(exc).__name__}); check for a remaining server process."
+                return
+            self._model_stopped_at = time.monotonic()
             self.server = None
 
 
@@ -105,28 +152,75 @@ def _paths(root: Path) -> tuple[str, Path, Path]:
     return job, root / ".local" / "audit" / f"{job}.jsonl", root / ".local" / "reports" / f"{job}.json"
 
 
+def _save_report(path: Path, report: dict) -> None:
+    """Publish a new report only after its complete JSON has reached disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(report, indent=2)  # ASCII escapes also handle arbitrary app names.
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=path.name + ".",
+                                         suffix=".tmp", dir=path.parent, delete=False) as fh:
+            temporary = Path(fh.name)
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"report already exists: {path}")
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _model_metadata(root: Path) -> dict | None:
+    try:
+        manifest = json.loads((root / "docs" / "model-manifest.json").read_text(encoding="utf-8"))
+        model, serving = manifest["model"], manifest["serving"]
+        return {
+            "repository": model["repository"], "revision": model["revision"],
+            "file": model["file"], "sha256": model["sha256"],
+            "quantization": model["quantization"], "runtime_release": manifest["runtime"]["release"],
+            "serving": {
+                "context_tokens": int(serving["context_tokens"]),
+                "max_tokens": int(serving["max_tokens"]),
+                "threads": int(serving["threads"]),
+                "max_model_seconds": float(serving.get("max_model_seconds", 600)),
+            },
+        }
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
 def run_once(request: str, approver, *, apply: bool, use_model: bool, root: Path | None = None,
              progress: Callable[[str], None] | None = None) -> dict:
     from .winhost import WindowsHost
     root = root or app_root()
     chooser = LazyChooser(root, progress) if use_model else None
+    report = None
     try:
         job, audit, report_path = _paths(root)
         decide = approver if apply else (lambda req: (approver(req), False)[1])
-        report = Pipeline(chooser, limits=REAL_LIMITS).run(request, WindowsHost(root), decide, audit, job)
-        report["applied"] = apply
-        if chooser is not None and chooser.note:
-            report["notes"].append(chooser.note)
-        try:
-            report_path.parent.mkdir(parents=True, exist_ok=True)
-            report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")   # ASCII: any name can be written
-            report["report_path"] = str(report_path)
-        except (OSError, ValueError) as exc:
-            report["notes"].append(f"The report file could not be written: {exc}")
-        return report
+        report = Pipeline(chooser, limits=REAL_LIMITS,
+                          model_metadata=_model_metadata(root) if use_model else None).run(
+                              request, WindowsHost(root), decide, audit, job)
     finally:
         if chooser is not None:
-            chooser.close()
+            try:
+                chooser.close()
+            except Exception as exc:
+                if report is None:
+                    raise
+                report["notes"].append(f"Local model cleanup failed ({type(exc).__name__}).")
+    report["applied"] = apply
+    if chooser is not None and chooser.note:
+        report["notes"].append(chooser.note)
+    try:
+        _save_report(report_path, report | {"report_path": str(report_path)})
+        report["report_path"] = str(report_path)
+    except (OSError, ValueError, TypeError) as exc:
+        report["notes"].append(f"The report file could not be written: {exc}")
+    return report
 
 
 def _console_approver(req: ApprovalRequest) -> bool:
@@ -137,9 +231,47 @@ def _console_approver(req: ApprovalRequest) -> bool:
         return False
 
 
-def restore(job_id: str, root: Path | None = None) -> list[str]:
+def restore(job_id: str, root: Path | None = None, *, approval_mode: str = "direct_call",
+            approved_targets: list[str] | None = None, approved_snapshot: str | None = None) -> list[str]:
+    """Restore a confirmed job and keep a separate, correlated audit trail for the restore itself."""
+    if approved_targets is not None and not approved_snapshot:
+        raise ValueError("restore approval is missing its journal snapshot")
+    from .audit import AuditError, AuditLog
     from .winhost import WindowsHost
-    return WindowsHost(root or app_root()).restore_job(job_id)
+    root = root or app_root()
+    host = WindowsHost(root)
+    operation_id = f"restore-{uuid.uuid4().hex[:12]}"
+    audit_path = root / ".local" / "audit" / f"{operation_id}.jsonl"
+    report_path = root / ".local" / "reports" / f"{operation_id}.json"
+    audit = AuditLog(audit_path, job_id=operation_id)
+    if approved_targets is None:
+        targets, approved_snapshot = host.restore_plan_snapshot(job_id)
+    else:
+        targets = list(approved_targets)
+    audit.write("restore_started", original_job_id=job_id, tenant="local_desktop",
+                source_ip=None, credential_id=None)
+    audit.write("approval", title="Restore job", targets=targets, approved=True, mode=approval_mode,
+                displayed_count=len(targets), snapshot_sha256=approved_snapshot)
+    problems = host.restore_job(job_id, on_event=lambda event, **fields: audit.write(event, **fields),
+                                expected_targets=targets, expected_snapshot=approved_snapshot)
+    audit_finalized = True
+    try:
+        head = audit.write("restore_finished", original_job_id=job_id,
+                           status="restored" if not problems else "incomplete_restore", problems=len(problems))
+    except AuditError as exc:
+        problems.append(f"restore audit could not be completed: {exc}")
+        head = audit.head
+        audit_finalized = False
+    summary = {"job_id": operation_id, "request_id": operation_id,
+               "operation": "restore", "original_job_id": job_id,
+               "finished": True, "status": "restored" if not problems else "incomplete_restore",
+               "problems": problems, "audit_head": head, "audit_finalized": audit_finalized,
+               "tenant": "local_desktop", "model": None, "api_cost_usd": 0}
+    try:
+        _save_report(report_path, summary | {"report_path": str(report_path)})
+    except (OSError, ValueError, TypeError) as exc:
+        problems.append(f"restore report could not be written: {exc}")
+    return problems
 
 
 def restore_plan(job_id: str, root: Path | None = None) -> list[str]:
@@ -148,9 +280,15 @@ def restore_plan(job_id: str, root: Path | None = None) -> list[str]:
     return WindowsHost(root or app_root()).restore_plan(job_id)
 
 
-def plan_text(plan: list[str], limit: int = 12) -> str:
-    shown = [escape_unsafe(p)[:200] for p in plan[:limit]]
-    return "\n".join(shown + ([f"... and {len(plan) - limit} more"] if len(plan) > limit else []))
+def restore_plan_snapshot(job_id: str, root: Path | None = None) -> tuple[list[str], str]:
+    """Return the displayed targets and a digest of their full recovery journal entries."""
+    from .winhost import WindowsHost
+    return WindowsHost(root or app_root()).restore_plan_snapshot(job_id)
+
+
+def plan_text(plan: list[str]) -> str:
+    """Render every restore target without truncating what the person must approve."""
+    return "\n".join(f"{i}. {escape_unsafe(target)}" for i, target in enumerate(plan, 1))
 
 
 def audit_check(job_id: str, root: Path | None = None) -> dict:
@@ -160,16 +298,28 @@ def audit_check(job_id: str, root: Path | None = None) -> dict:
     log is still a valid chain); the hash kept in the report can."""
     from .audit import verify
     root = root or app_root()
-    out: dict = {"job_id": job_id, "intact": False, "chain_ok": False, "matches_report": False}
+    out: dict = {"job_id": job_id, "intact": False, "chain_ok": False,
+                 "complete": False, "matches_report": False}
     if not job_id.replace("-", "").replace("_", "").isalnum():
         return out | {"problem": "invalid job id"}
     try:
-        out["chain_ok"], out["head"] = verify(root / ".local" / "audit" / f"{job_id}.jsonl")
+        audit_path = root / ".local" / "audit" / f"{job_id}.jsonl"
+        out["chain_ok"], out["head"] = verify(audit_path)
         report = json.loads((root / ".local" / "reports" / f"{job_id}.json").read_text(encoding="utf-8"))
-        out["matches_report"] = isinstance(report, dict) and report.get("audit_head") == out["head"]
+        out["matches_report"] = (isinstance(report, dict) and report.get("audit_head") == out["head"]
+                                 and report.get("audit_finalized") is True)
+        if out["chain_ok"]:
+            lines = audit_path.read_text(encoding="utf-8").split("\n")
+            if lines and lines[-1] == "":
+                lines.pop()
+            first, last = json.loads(lines[0]), json.loads(lines[-1])
+            pair = {"job_started": "job_finished", "restore_started": "restore_finished"}
+            out["complete"] = (first.get("event") in pair
+                               and last.get("event") == pair[first["event"]]
+                               and first.get("job_id") == job_id and last.get("job_id") == job_id)
     except (OSError, ValueError) as exc:
         out["problem"] = f"{type(exc).__name__}: {exc}"
-    out["intact"] = bool(out["chain_ok"] and out["matches_report"])
+    out["intact"] = bool(out["chain_ok"] and out["matches_report"] and out["complete"])
     return out
 
 
@@ -198,6 +348,9 @@ def describe(report: dict) -> list[str]:
             lines.append(f"  declined {op}: {target}")
     for n in report.get("notes", []):
         lines.append(f"  note: {one_line(n)}")
+    for item in report.get("alerts", []):
+        lines.append(f"  ALERT {one_line(item.get('id'))}: {one_line(item.get('reason'))} "
+                     f"(see docs/INCIDENT_RUNBOOK.md)")
     if report.get("report_path"):
         lines.append(f"Report: {report['report_path']}")
     return lines
@@ -253,23 +406,51 @@ def ui(apply: bool) -> None:
         write("Looking for the app...")
         threading.Thread(target=worker, args=(text,), daemon=True).start()
 
+    def confirm_restore(plan: list[str]) -> bool:
+        """Show the entire restore plan in a scrollable modal; closing the window declines."""
+        dialog = tk.Toplevel(root_win)
+        dialog.title(f"Put {len(plan)} items back?")
+        dialog.transient(root_win)
+        answer = [False]
+        tk.Label(dialog, text="Review every target before restoring:", padx=10, pady=8).pack(anchor="w")
+        targets = scrolledtext.ScrolledText(dialog, width=110, height=20, wrap="word")
+        targets.pack(fill="both", expand=True, padx=10)
+        targets.insert("1.0", plan_text(plan))
+        targets.configure(state="disabled")
+        buttons = tk.Frame(dialog, padx=10, pady=10)
+        buttons.pack(fill="x")
+
+        def accept() -> None:
+            answer[0] = True
+            dialog.destroy()
+
+        tk.Button(buttons, text="Restore these items", command=accept).pack(side="left")
+        cancel = tk.Button(buttons, text="Cancel", command=dialog.destroy)
+        cancel.pack(side="left", padx=6)
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        cancel.focus_set()
+        dialog.grab_set()
+        root_win.wait_window(dialog)
+        return answer[0]
+
     def restore_last() -> None:
         if not state["last_job"] or state["busy"]:
             return
         try:
-            plan = restore_plan(state["last_job"], root_dir)
+            plan, snapshot = restore_plan_snapshot(state["last_job"], root_dir)
         except OSError:
             write("Nothing to restore for the last job.")
             return
         if not plan:
             write("Nothing to restore for the last job.")
             return
-        # The person sees what will be put back before anything moves; the default answer is No.
-        if not messagebox.askyesno("Put these items back?", plan_text(plan), icon="question", default="no"):
+        # The person sees the whole plan before anything moves; closing the dialog declines.
+        if not confirm_restore(plan):
             write("Restore cancelled.")
             return
         try:
-            failures = restore(state["last_job"], root_dir)
+            failures = restore(state["last_job"], root_dir, approval_mode="ui", approved_targets=plan,
+                               approved_snapshot=snapshot)
         except Exception:
             saved = log_error(root_dir, traceback.format_exc())
             write(f"Restore failed. Details saved to: {saved}")
@@ -340,11 +521,11 @@ def main(argv: list[str] | None = None) -> None:
             print(line)
     elif args.cmd == "restore":
         try:
-            plan = restore_plan(args.job_id)
+            plan, snapshot = restore_plan_snapshot(args.job_id)
         except OSError as exc:
             print(f"nothing to restore: {exc}")
             return
-        print("This will be put back:\n" + plan_text(plan, limit=50))
+        print("This will be put back:\n" + plan_text(plan))
         try:
             agreed = args.yes or input("Restore? [y/N] ").strip().casefold() in ("y", "yes")
         except EOFError:   # no terminal to ask on
@@ -352,7 +533,8 @@ def main(argv: list[str] | None = None) -> None:
         if not agreed:
             print("cancelled (pass --yes to restore without being asked)")
             return
-        failures = restore(args.job_id)
+        failures = restore(args.job_id, approval_mode="cli_yes" if args.yes else "cli_confirmed",
+                           approved_targets=plan, approved_snapshot=snapshot)
         print("restored" if not failures else "\n".join(failures))
     elif args.cmd == "audit":
         print(json.dumps(audit_check(args.job_id), indent=2))

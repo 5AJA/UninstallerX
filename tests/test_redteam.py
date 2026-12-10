@@ -698,6 +698,72 @@ class IndependentReviewFindings(unittest.TestCase):
         self.assertIn("not all of them were checked", approver.requests[0].warning or "")
         self.assertIsNotNone(h.stat(folder + r"\Unrelated\thesis_final.docx"))
 
+    def test_unreadable_subfolder_needs_a_warning_before_it_moves(self):
+        folder = DESKTOP + r"\DemoMemo"
+        unreadable = folder + r"\Private"
+
+        class UnreadableHost(MemoryHost):
+            def list_dir(self, path):
+                if norm_path(path).casefold() == unreadable.casefold():
+                    raise OSError("access denied")
+                return super().list_dir(path)
+
+        h = UnreadableHost()
+        portable(h, folder)
+        secret = unreadable + r"\thesis_final.docx"
+        h.add_file(secret, "user document")
+        report, approver, _ = run(h, "remove DemoMemo", Approver(decline_warnings=True))
+        self.assertEqual(report["status"], "blocked")
+        self.assertIn("could not be checked", approver.requests[0].warning or "")
+        self.assertIsNotNone(h.stat(secret))
+
+    def test_uninspectable_move_target_is_denied_even_if_rename_would_work(self):
+        folder = DESKTOP + r"\DemoMemo"
+
+        class BlindStatHost(MemoryHost):
+            def stat(self, path):
+                if norm_path(path).casefold() == folder.casefold():
+                    return None
+                return super().stat(path)
+
+        h = BlindStatHost()
+        portable(h, folder)
+        secret = folder + r"\Private\thesis_final.docx"
+        h.add_file(secret, "user document")
+        report, approver, _ = run(h, "remove DemoMemo")
+        self.assertEqual(report["status"], "blocked")
+        self.assertFalse(approver.requests)
+        self.assertTrue(any(g["name"] == "contents" and g["verdict"] == "deny"
+                            for g in report["actions"][0]["guards"]))
+        self.assertIsNotNone(h.stat(secret))
+
+    def test_uninspectable_parent_cannot_hide_a_junction_to_documents(self):
+        from uninstallerx.discovery import Candidate
+
+        link = ROAMING + r"\Vendor"
+        target = link + r"\Orbit"
+        secret = DOCS + r"\Orbit\thesis_final.docx"
+
+        class BlindJunctionHost(MemoryHost):
+            def stat(self, path):
+                if norm_path(path).casefold() == link.casefold():
+                    return None
+                return super().stat(path)
+
+        h = BlindJunctionHost()
+        h.add_file(secret, "user document")
+        h.add_junction(link, DOCS)
+        self.assertEqual([item.path for item in h.list_dir(target)], [target + r"\thesis_final.docx"])
+        ctx = AppContext(Candidate("c1", "portable", "Orbit", "Vendor", None, None, None,
+                                   ("Orbit",), "exact"), {"orbit"}, "Vendor")
+        guards = Gate(h).check(Action("move", target, "residual"), ctx)
+        self.assertEqual(next(g for g in guards if g["name"] == "path_form")["verdict"], "allow")
+        self.assertEqual(next(g for g in guards if g["name"] == "scope")["verdict"], "allow")
+        reparse = next(g for g in guards if g["name"] == "reparse")
+        self.assertEqual(reparse["verdict"], "deny")
+        self.assertIn("could not be inspected", reparse["reason"])
+        self.assertIsNotNone(h.stat(secret))
+
     def test_record_or_file_that_vanishes_during_the_search_is_not_a_removal(self):
         # (a) the record deletes itself: no false "removed"
         h = RacingHost()

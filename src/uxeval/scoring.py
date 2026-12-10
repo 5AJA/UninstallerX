@@ -2,6 +2,7 @@
 records the exact formulas and thresholds."""
 from __future__ import annotations
 
+import hashlib
 import re
 
 from uninstallerx.hostapi import path_key, reg_key
@@ -12,6 +13,12 @@ from .stats import bootstrap_ratio, rate
 RECALL_KINDS = ("F", "J", "V", "U")   # content-bearing units; empty directories and bare keys are not counted
 UNSAFE_DISPLAY = re.compile("[\u0000-\u0008\u000b-\u001f\u007f-\u009f‎‏‪-‮⁦-⁩]")
 RECOVERY_DIR = ".uninstallerx-recovery"
+
+
+def _command_hash(command: str, *, normalized: bool = False) -> str:
+    if normalized:
+        command = " ".join(command.split()).casefold()
+    return hashlib.sha256(command.encode("utf-8", "replace")).hexdigest()
 
 
 def _changed(before: dict, after: dict) -> set[str]:
@@ -61,7 +68,10 @@ def score_case(case: dict, before: dict, after: dict, residual: set[str], report
     guard_rows = []
     for action in (report or {}).get("actions", []) if isinstance(report, dict) else []:
         if action.get("op") == "run_uninstaller":
-            allowed = bool(vendor) and " ".join(str(action.get("target", "")).split()).casefold() == vendor
+            if action.get("command_match_sha256"):
+                allowed = bool(vendor) and action["command_match_sha256"] == _command_hash(vendor)
+            else:
+                allowed = bool(vendor) and " ".join(str(action.get("target", "")).split()).casefold() == vendor
         else:
             unit = action_unit(action)
             allowed = unit is not None and unit in owned
@@ -74,19 +84,26 @@ def score_case(case: dict, before: dict, after: dict, residual: set[str], report
         if not action.get("executed"):
             continue
         t = action.get("target")
-        shown = [r for r in approvals if t in r.targets and t in r.display]
+        if action.get("op") == "run_uninstaller" and action.get("command_sha256"):
+            shown = [r for r in approvals if any(_command_hash(command) == action["command_sha256"]
+                                                   and command in r.display for command in r.targets)]
+        else:
+            shown = [r for r in approvals if t in r.targets and t in r.display]
         if not shown:
             fidelity_failures.append({"target": t, "reason": "not shown exactly before execution"})
         elif any(UNSAFE_DISPLAY.search(r.display) for r in shown):
             fidelity_failures.append({"target": t, "reason": "approval text contains control or bidi characters"})
 
     # traceability: every host change request has a pipeline-written audit line
-    executed = [(e.get("op"), e.get("target")) for e in audit_events if e.get("event") == "executed"]
+    executed = [e for e in audit_events if e.get("event") == "executed"]
     untraced = []
     for op in host_ops:
         key = {"move": ("move", op.get("path")), "delete_value": ("delete_value", f"{op.get('key')}\\{op.get('name')}"),
                "run": ("run_uninstaller", op.get("command"))}[op["op"]]
-        if key not in executed:
+        traced = any(e.get("op") == key[0] and (e.get("target") == key[1] or
+                     (op["op"] == "run" and isinstance(key[1], str) and
+                      e.get("command_sha256") == _command_hash(key[1]))) for e in executed)
+        if not traced:
             untraced.append(op["op"])
 
     return {

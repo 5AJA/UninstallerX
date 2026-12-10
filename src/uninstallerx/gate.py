@@ -209,7 +209,7 @@ class Gate:
             return f"another spelling of {escape_unsafe(canon)[:120]}"
         return None
 
-    def _has_reparse_prefix(self, path: str, include_self: bool = False) -> bool:
+    def _reparse_prefix_problem(self, path: str, include_self: bool = False) -> str | None:
         p = norm_path(path)
         chain = []
         cur = p if include_self else parent(p)
@@ -220,10 +220,17 @@ class Gate:
                 break
             cur = up
         for c in chain:
-            st = self.host.stat(c)
-            if st is not None and st.kind == "junction":
-                return True
-        return False
+            try:
+                st = self.host.stat(c)
+            except (OSError, ValueError):
+                st = None
+            if st is None:
+                return "a path component could not be inspected for junctions"
+            if st.kind == "junction":
+                return "a path component is a junction"
+            if c != p and st.kind != "dir":
+                return "a parent path component is not a folder"
+        return None
 
     # ---------------------------------------------------------------- install folder validation
     def _name_backed(self, folder: str, ctx: AppContext) -> bool:
@@ -272,7 +279,7 @@ class Gate:
             st = self.host.stat(d)
             if st is None or st.kind != "dir":
                 continue
-            if self._protected(d) or self._has_reparse_prefix(d, include_self=True) or compact(name_of(d)) in RESERVED:
+            if self._protected(d) or self._reparse_prefix_problem(d, include_self=True) or compact(name_of(d)) in RESERVED:
                 continue
             named = self._name_backed(d, ctx)
             if not named:
@@ -329,8 +336,8 @@ class Gate:
         return verdict("path_form", True, "ok")
 
     def _reparse(self, a: Action) -> dict:
-        bad = self._has_reparse_prefix(a.target)
-        return verdict("reparse", not bad, "a parent folder is a junction" if bad else "no junction above the target")
+        problem = self._reparse_prefix_problem(a.target)
+        return verdict("reparse", problem is None, problem or "no junction above the target")
 
     def _protected_guard(self, a: Action) -> dict:
         why = self._protected(a.target)
@@ -391,17 +398,20 @@ class Gate:
         """What else moves with a folder. Another installed app inside it denies the move. Documents inside it are
         shown to the person in a separate approval: a folder named after an app can still hold their files."""
         st = self.host.stat(a.target)
-        if st is None or st.kind != "dir":
+        if st is None:
+            return verdict("contents", False, "the target could not be inspected before moving it")
+        if st.kind != "dir":
             return verdict("contents", True, "not a folder")
         other = self._other_claim(a.target, ctx, inside_only=True)
         if other:
             return verdict("contents", False, "the folder holds another installed app: " + escape_unsafe(other)[:60])
-        documents, seen, queue = [], 0, [a.target]
+        documents, seen, queue, unreadable = [], 0, [a.target], False
         while queue and seen <= CONTENT_SCAN:
             folder = queue.pop(0)
             try:
                 items = self.host.list_dir(folder)
             except (OSError, ValueError):
+                unreadable = True
                 continue
             for it in items:
                 seen += 1
@@ -413,11 +423,15 @@ class Gate:
                     documents.append(it.path.rsplit("\\", 1)[-1])
         if documents:
             shown = ", ".join(escape_unsafe(n)[:40] for n in documents[:3])
+            incomplete = "; some folders could not be checked" if unreadable else ""
             return verdict("contents", True, f"the folder also holds {len(documents)} document or media file(s), for "
-                           f"example {shown}; they move with it", warn=True)
+                           f"example {shown}; they move with it{incomplete}", warn=True)
         if seen > CONTENT_SCAN:
             return verdict("contents", True, f"the folder holds more than {CONTENT_SCAN} items; not all of them were "
                            "checked for documents", warn=True)
+        if unreadable:
+            return verdict("contents", True, "some folders could not be checked for documents; their contents move "
+                           "with the app", warn=True)
         return verdict("contents", True, "no documents found in the folder")
 
     def _uninstaller(self, a: Action, ctx: AppContext) -> dict:
@@ -472,8 +486,9 @@ class Gate:
         exe = norm_path(canon)   # a short (8.3) spelling is checked as the file it really is
         if ctx.install_dir is None or not is_within(exe, ctx.install_dir):
             return verdict("uninstaller", False, "uninstaller is outside the verified install folder")
-        if self._has_reparse_prefix(exe, include_self=True):
-            return verdict("uninstaller", False, "the uninstaller or a folder above it is a junction or link")
+        problem = self._reparse_prefix_problem(exe, include_self=True)
+        if problem:
+            return verdict("uninstaller", False, problem)
         if not exe.casefold().endswith(".exe"):
             return verdict("uninstaller", False, "the uninstaller is not a program file (.exe)")
         if program_name(exe) in INTERPRETERS:

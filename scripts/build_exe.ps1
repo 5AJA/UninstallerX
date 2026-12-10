@@ -59,6 +59,7 @@ $docsTarget = Join-Path $bundle 'docs'
 $licenseTarget = Join-Path $bundle 'licenses'
 New-Item -ItemType Directory -Path $docsTarget, $licenseTarget -Force | Out-Null
 Copy-Item -LiteralPath $manifestPath -Destination $docsTarget
+Copy-Item -LiteralPath (Join-Path $repo 'docs\INCIDENT_RUNBOOK.md') -Destination $docsTarget
 if (-not $NoModel) {
     $modelTarget = Join-Path $bundle ".local\models\$modelName"
     $runtimeTarget = Join-Path $bundle ".local\runtime\llama-$release-cpu"

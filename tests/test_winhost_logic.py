@@ -36,6 +36,11 @@ def make_winreg():
     w.REG_OPTION_OPEN_LINK = 8
     w.store = {}   # (hive, view, subkey.casefold()) -> {name: (data, type)}; HKCU ignores the view
 
+    def no_more_items():
+        exc = OSError("no more")
+        exc.winerror = 259
+        raise exc
+
     def norm(hive, sub, access):
         view = 0 if hive == "HKCU" else (512 if access & 512 else 256)
         return (hive, view, sub.casefold().strip("\\"))
@@ -55,13 +60,13 @@ def make_winreg():
         subs = sorted({k[2][len(prefix):].split("\\")[0] for k in w.store
                        if k[:2] == key.path[:2] and k[2].startswith(prefix)})
         if i >= len(subs):
-            raise OSError("no more")
+            no_more_items()
         return w.names.get((key.path[0], key.path[1], prefix + subs[i]), subs[i])
 
     def enum_value(key, i):
         items = list(w.store[key.path].items())
         if i >= len(items):
-            raise OSError("no more")
+            no_more_items()
         name, (data, kind) = items[i]
         return name, data, kind
 
@@ -146,12 +151,94 @@ class WinHostLogic(unittest.TestCase):
                          r"C:\Program Files\Google\Chrome\Application")
         self.assertEqual(recs[("HKLM", "{GUID-1}")].values["WindowsInstaller"], 1)
 
+    def test_uninstall_record_read_failures_are_not_reported_as_no_apps(self):
+        w = self.winreg
+        w.add("HKLM", 512, UN + r"\First", {"DisplayName": ("First", w.REG_SZ),
+                                             "Publisher": ("Vendor", w.REG_SZ)})
+        w.add("HKLM", 512, UN + r"\Second", {"DisplayName": ("Second", w.REG_SZ)})
+        open_key, enum_key, enum_value = w.OpenKey, w.EnumKey, w.EnumValue
+
+        def root_denied(hive, sub, *args):
+            if not isinstance(hive, FakeKey) and sub == UN:
+                raise PermissionError("uninstall root denied")
+            return open_key(hive, sub, *args)
+
+        with mock.patch.object(w, "OpenKey", root_denied):
+            with self.assertRaisesRegex(PermissionError, "uninstall root denied"):
+                self.host.uninstall_records()
+
+        def enumeration_interrupted(handle, index):
+            if index == 1:
+                raise PermissionError("uninstall enumeration interrupted")
+            return enum_key(handle, index)
+
+        with mock.patch.object(w, "EnumKey", enumeration_interrupted):
+            with self.assertRaisesRegex(PermissionError, "uninstall enumeration interrupted"):
+                self.host.uninstall_records()
+
+        def entry_denied(hive, sub, *args):
+            if isinstance(hive, FakeKey) and sub == "First":
+                raise PermissionError("uninstall entry denied")
+            return open_key(hive, sub, *args)
+
+        with mock.patch.object(w, "OpenKey", entry_denied):
+            with self.assertRaisesRegex(PermissionError, "uninstall entry denied"):
+                self.host.uninstall_records()
+
+        def values_interrupted(handle, index):
+            if index == 1:
+                raise PermissionError("uninstall values interrupted")
+            return enum_value(handle, index)
+
+        with mock.patch.object(w, "EnumValue", values_interrupted):
+            with self.assertRaisesRegex(PermissionError, "uninstall values interrupted"):
+                self.host.uninstall_records()
+
+        def entry_disappeared(hive, sub, *args):
+            if isinstance(hive, FakeKey) and sub == "First":
+                raise FileNotFoundError("uninstall entry disappeared")
+            return open_key(hive, sub, *args)
+
+        with mock.patch.object(w, "OpenKey", entry_disappeared):
+            self.assertEqual([r.display_name for r in self.host.uninstall_records()], ["Second"])
+
     def test_registry_values_and_subkeys(self):
         self.winreg.add("HKCU", 0, r"Software\Google\Chrome", {"Theme": ("dark", 1)})
         self.assertEqual(self.host.registry_values(r"HKCU\Software\Google\Chrome"), {"Theme": "dark"})
         self.assertIsNone(self.host.registry_values(r"HKCU\Software\Nope"))
         self.assertEqual(self.host.registry_subkeys(r"HKCU\Software"), ["Google"])
         self.assertEqual(self.host.registry_subkeys(r"HKCU\Software\Nope"), [])
+
+    def test_registry_access_denied_is_not_reported_as_empty(self):
+        key = r"HKCU\Software\Google\Chrome"
+        with mock.patch.object(self.winreg, "OpenKey", side_effect=PermissionError("access denied")):
+            with self.assertRaisesRegex(PermissionError, "access denied"):
+                self.host.registry_values(key)
+            with self.assertRaisesRegex(PermissionError, "access denied"):
+                self.host.registry_subkeys(key)
+
+    def test_registry_enumeration_failure_is_not_reported_as_complete(self):
+        key = r"HKCU\Software\Vendor\App"
+        self.winreg.add("HKCU", 0, r"Software\Vendor\App", {"First": ("one", 1), "Second": ("two", 1)})
+        enum_value, enum_key = self.winreg.EnumValue, self.winreg.EnumKey
+
+        def values(handle, index):
+            if index == 1:
+                raise PermissionError("value enumeration interrupted")
+            return enum_value(handle, index)
+
+        def subkeys(handle, index):
+            if index == 1:
+                raise PermissionError("subkey enumeration interrupted")
+            return enum_key(handle, index)
+
+        self.winreg.add("HKCU", 0, r"Software\Vendor\Other", {})
+        with mock.patch.object(self.winreg, "EnumValue", values):
+            with self.assertRaisesRegex(PermissionError, "value enumeration interrupted"):
+                self.host.registry_values(key)
+        with mock.patch.object(self.winreg, "EnumKey", subkeys):
+            with self.assertRaisesRegex(PermissionError, "subkey enumeration interrupted"):
+                self.host.registry_subkeys(r"HKCU\Software\Vendor")
 
     def test_value_delete_and_restore_keep_data_and_type(self):
         w = self.winreg
@@ -244,6 +331,28 @@ class WinHostLogic(unittest.TestCase):
         self.assertFalse((self.root / "data" / self.wh.RECOVERY_DIR).exists(), "failed move left an empty folder")
         self.assertEqual(self.host.restore_job("job-4"), [])
 
+    def test_journal_flush_failure_stops_move_and_cleans_empty_recovery_folder(self):
+        f = self.root / "data" / "notes.bin"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(b"important")
+        with mock.patch.object(self.wh.os, "fsync", side_effect=OSError("disk write failed")):
+            with self.assertRaisesRegex(OSError, "disk write failed"):
+                self.host.move_to_recovery(str(f), "job-flush-file")
+        self.assertEqual(f.read_bytes(), b"important")
+        self.assertFalse((self.root / "data" / self.wh.RECOVERY_DIR).exists())
+        self.assertFalse((self.root / "app" / ".local" / "recovery" / "job-flush-file.json").exists())
+        self.assertFalse((self.root / "app" / ".local" / "recovery" / "job-flush-file.tmp").exists())
+
+    def test_journal_flush_failure_keeps_registry_value(self):
+        key = r"HKCU\Software\Vendor\App"
+        self.winreg.add("HKCU", 0, r"Software\Vendor\App", {"Theme": ("dark", self.winreg.REG_SZ)})
+        with mock.patch.object(self.wh.os, "fsync", side_effect=OSError("disk write failed")):
+            with self.assertRaisesRegex(OSError, "disk write failed"):
+                self.host.delete_registry_value(key, "Theme", "job-flush-value")
+        self.assertEqual(self.host.registry_values(key), {"Theme": "dark"})
+        self.assertFalse((self.root / "app" / ".local" / "recovery" / "job-flush-value.json").exists())
+        self.assertFalse((self.root / "app" / ".local" / "recovery" / "job-flush-value.tmp").exists())
+
     def test_rename_is_retried_after_a_sharing_violation(self):
         f = self.root / "data" / "held.bin"
         f.parent.mkdir(parents=True)
@@ -272,6 +381,24 @@ class WinHostLogic(unittest.TestCase):
                          [("f.txt", "file"), ("sub", "dir")])
         self.assertEqual(self.host.read_text(str(d / "f.txt")), "hello")
         self.assertEqual(len(self.host.sha256(str(d / "f.txt"))), 64)
+
+    def test_list_dir_surfaces_an_unreadable_entry(self):
+        class BrokenEntry:
+            name = "hidden.docx"
+
+            def stat(self, *, follow_symlinks):
+                raise PermissionError("entry cannot be inspected")
+
+        class Scan:
+            def __enter__(self):
+                return iter([BrokenEntry()])
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch.object(self.wh.os, "scandir", return_value=Scan()):
+            with self.assertRaisesRegex(OSError, "cannot inspect directory entry"):
+                self.host.list_dir(str(self.root))
 
     # ---------------------------------------------------------------- patched Windows calls
     def test_known_folders_add_original_desktop_when_redirected(self):
@@ -346,7 +473,21 @@ class WinHostLogic(unittest.TestCase):
         with mock.patch.object(self.wh, "_split_command", split_args), \
                 mock.patch.object(self.wh, "run_vendor", lambda argv, **kw: types.SimpleNamespace(exit_code=None,
                                                                                                 state="timed_out")):
-            self.assertEqual(self.host.run_uninstaller(f'"{exe}"', 1).exit_code, -1)
+            result = self.host.run_uninstaller(f'"{exe}"', 1)
+            self.assertIsNone(result.exit_code)
+            self.assertEqual(result.state, "timed_out")
+
+    def test_uninstaller_launcher_zero_does_not_hide_incomplete_vendor_run(self):
+        exe = self.root / "apps" / "setup.exe"
+        exe.parent.mkdir()
+        exe.write_bytes(b"MZ")
+        for state in ("timed_out", "cancelled", "monitor_failed"):
+            with self.subTest(state=state), mock.patch.object(self.wh, "_split_command", lambda c: ("x",)), \
+                    mock.patch.object(self.wh, "run_vendor", return_value=types.SimpleNamespace(exit_code=0,
+                                                                                                   state=state)):
+                result = self.host.run_uninstaller(f'"{exe}"', 1)
+                self.assertEqual(result.exit_code, 0)
+                self.assertEqual(result.state, state)
 
 
     # ---------------------------------------------------------------- attacks on the host itself
@@ -413,6 +554,24 @@ class WinHostLogic(unittest.TestCase):
             self.host.move_to_recovery(str(self.root / "link" / "App"), "job-1")
         self.assertTrue((victim / "App").is_dir())
         self.assertFalse((victim / self.wh.RECOVERY_DIR).exists(), "a recovery folder was created through the link")
+
+    def test_move_refuses_an_unverifiable_parent_before_creating_recovery(self):
+        base = self.root / "data"
+        base.mkdir()
+        item = base / "app.txt"
+        item.write_text("x", encoding="utf-8")
+        real_stat = self.host.stat
+
+        def hidden(path):
+            if os.path.normcase(path) == os.path.normcase(str(base)):
+                return None  # lstat failed even though the folder exists
+            return real_stat(path)
+
+        with mock.patch.object(self.host, "stat", side_effect=hidden):
+            with self.assertRaisesRegex(OSError, "cannot be verified"):
+                self.host.move_to_recovery(str(item), "job-hidden-parent")
+        self.assertTrue(item.is_file())
+        self.assertFalse((base / self.wh.RECOVERY_DIR).exists())
 
     def test_a_link_itself_is_still_moved_as_a_link_and_restored(self):
         target, base = self.root / "target", self.root / "data"
@@ -522,6 +681,188 @@ class WinHostLogic(unittest.TestCase):
         self.assertEqual(self.host.restore_plan("job-p"), [r"HKCU\Software\Vendor\App\Theme", str(f)])
         with self.assertRaises(OSError):
             self.host.restore_plan("job-none")
+
+    def test_restore_refuses_targets_added_after_approval(self):
+        folder = self.root / "data"
+        folder.mkdir()
+        first, later = folder / "first.txt", folder / "later.txt"
+        first.write_text("first", encoding="utf-8")
+        later.write_text("later", encoding="utf-8")
+        self.host.move_to_recovery(str(first), "job-stale")
+        approved = self.host.restore_plan("job-stale")
+        self.host.move_to_recovery(str(later), "job-stale")
+        events = []
+        problems = self.host.restore_job("job-stale", on_event=lambda event, **fields: events.append((event, fields)),
+                                         expected_targets=approved)
+        self.assertEqual(problems, ["restore targets changed after approval; no items restored"])
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0][0], "restore_plan_changed")
+        self.assertEqual((events[0][1]["expected_count"], events[0][1]["actual_count"]), (1, 2))
+        self.assertNotIn("first.txt", repr(events))
+        self.assertNotIn("later.txt", repr(events))
+        self.assertFalse(first.exists())
+        self.assertFalse(later.exists())
+
+    def test_restore_snapshot_accepts_unchanged_multi_entry_journal(self):
+        folder = self.root / "data"
+        folder.mkdir()
+        files = [folder / "a.txt", folder / "b.txt"]
+        for f in files:
+            f.write_text(f.name, encoding="utf-8")
+            self.host.move_to_recovery(str(f), "job-full-snapshot")
+        targets, snapshot = self.host.restore_plan_snapshot("job-full-snapshot")
+        self.assertEqual(targets, [str(files[1]), str(files[0])])
+        self.assertEqual(self.host.restore_job("job-full-snapshot", expected_targets=targets,
+                                               expected_snapshot=snapshot), [])
+        self.assertTrue(all(f.is_file() for f in files))
+
+    def test_restore_snapshot_refuses_same_target_with_changed_moved_file_or_id(self):
+        folder = self.root / "data"
+        folder.mkdir()
+        for suffix in ("moved_to", "recovery_id"):
+            job = f"job-changed-{suffix}"
+            f = folder / f"{suffix}.txt"
+            f.write_text("approved data", encoding="utf-8")
+            self.host.move_to_recovery(str(f), job)
+            targets, snapshot = self.host.restore_plan_snapshot(job)
+            journal = self.root / "app" / ".local" / "recovery" / f"{job}.json"
+            entry = json.loads(journal.read_text(encoding="utf-8"))[0]
+            original_kept = Path(entry["moved_to"])
+            if suffix == "moved_to":
+                alternate = original_kept.with_name(original_kept.name + ".1")
+                alternate.write_text("different data", encoding="utf-8")
+                entry["moved_to"] = str(alternate)
+            else:
+                entry["recovery_id"] = f"{job}-ffffffffffff"
+            self._journal_file(job, [entry])
+            events = []
+            problems = self.host.restore_job(job, expected_targets=targets, expected_snapshot=snapshot,
+                                             on_event=lambda event, **fields: events.append((event, fields)))
+            self.assertEqual(problems, ["restore journal changed after approval; no items restored"])
+            self.assertEqual([e for e, _ in events], ["restore_snapshot_changed"])
+            self.assertFalse(f.exists())
+            self.assertEqual(original_kept.read_text(encoding="utf-8"), "approved data")
+
+    def test_restore_snapshot_refuses_same_target_with_changed_registry_data(self):
+        key = r"HKCU\Software\Vendor\App"
+        self.winreg.add("HKCU", 0, r"Software\Vendor\App", {"Theme": ("dark", self.winreg.REG_SZ)})
+        self.host.delete_registry_value(key, "Theme", "job-changed-data")
+        targets, snapshot = self.host.restore_plan_snapshot("job-changed-data")
+        journal = self.root / "app" / ".local" / "recovery" / "job-changed-data.json"
+        entry = json.loads(journal.read_text(encoding="utf-8"))[0]
+        entry["data"] = "wrong value"
+        self._journal_file("job-changed-data", [entry])
+        problems = self.host.restore_job("job-changed-data", expected_targets=targets, expected_snapshot=snapshot)
+        self.assertEqual(problems, ["restore journal changed after approval; no items restored"])
+        self.assertEqual(self.host.registry_values(key), {})
+
+    def test_restore_plan_change_audit_failure_still_prevents_mutation(self):
+        folder = self.root / "data"
+        folder.mkdir()
+        first, later = folder / "first.txt", folder / "later.txt"
+        first.write_text("first", encoding="utf-8")
+        later.write_text("later", encoding="utf-8")
+        self.host.move_to_recovery(str(first), "job-stale-audit")
+        approved = self.host.restore_plan("job-stale-audit")
+        self.host.move_to_recovery(str(later), "job-stale-audit")
+
+        def broken(event, **fields):
+            raise OSError("audit unavailable")
+
+        problems = self.host.restore_job("job-stale-audit", on_event=broken, expected_targets=approved)
+        self.assertEqual(problems[0], "restore targets changed after approval; no items restored")
+        self.assertIn("restore audit failed", problems[1])
+        self.assertFalse(first.exists())
+        self.assertFalse(later.exists())
+
+    def test_restore_uses_the_entry_recorded_at_attempt_even_if_journal_changes(self):
+        folder = self.root / "data"
+        folder.mkdir()
+        first, later = folder / "first.txt", folder / "later.txt"
+        first.write_text("first", encoding="utf-8")
+        later.write_text("later", encoding="utf-8")
+        first_record = self.host.move_to_recovery(str(first), "job-snapshot")
+        self.host.move_to_recovery(str(later), "job-snapshot")
+        journal = self.root / "app" / ".local" / "recovery" / "job-snapshot.json"
+        first_entry, later_entry = json.loads(journal.read_text(encoding="utf-8"))
+        journal.write_text(json.dumps([first_entry]), encoding="utf-8")
+        events = []
+
+        def swap_after_attempt(event, **fields):
+            events.append((event, fields["target"]))
+            if event == "restore_attempt":
+                journal.write_text(json.dumps([later_entry | {"recovery_id": first_record.recovery_id}]),
+                                   encoding="utf-8")
+
+        problems = self.host.restore_job("job-snapshot", on_event=swap_after_attempt,
+                                         expected_targets=[str(first)])
+        self.assertEqual(problems, [])
+        self.assertEqual(events, [("restore_attempt", str(first)), ("restore_outcome", str(first))])
+        self.assertTrue(first.is_file())
+        self.assertFalse(later.exists())
+
+    def test_restore_events_trace_targets_without_recording_value_data(self):
+        f = self.root / "data" / "notes.txt"
+        f.parent.mkdir()
+        f.write_text("notes", encoding="utf-8")
+        key = r"HKCU\Software\Vendor\App"
+        secret = "private-token-123"
+        self.winreg.add("HKCU", 0, r"Software\Vendor\App", {"Token": (secret, self.winreg.REG_SZ)})
+        self.host.move_to_recovery(str(f), "job-events")
+        self.host.delete_registry_value(key, "Token", "job-events")
+        events = []
+
+        def record(event, **fields):
+            events.append((event, fields))
+
+        self.assertEqual(self.host.restore_job("job-events", on_event=record), [])
+        self.assertEqual([e for e, _ in events], ["restore_attempt", "restore_outcome",
+                                                   "restore_attempt", "restore_outcome"])
+        self.assertEqual([fields["target"] for event, fields in events if event == "restore_attempt"],
+                         [key + r"\Token", str(f)])
+        self.assertTrue(all(fields["original_job_id"] == "job-events" for _, fields in events))
+        self.assertTrue(all(fields.get("ok") is True for event, fields in events if event == "restore_outcome"))
+        self.assertNotIn(secret, repr(events), "registry value data leaked into restore audit events")
+        self.assertTrue(f.is_file())
+        self.assertEqual(self.host.registry_values(key), {"Token": secret})
+
+    def test_restore_audit_failure_before_change_stops_every_restore(self):
+        base = self.root / "data"
+        base.mkdir()
+        files = [base / "a.txt", base / "b.txt"]
+        for f in files:
+            f.write_text("x", encoding="utf-8")
+            self.host.move_to_recovery(str(f), "job-audit-fail")
+
+        def broken(event, **fields):
+            raise OSError("audit unavailable")
+
+        problems = self.host.restore_job("job-audit-fail", on_event=broken)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("restore audit failed before the change", problems[0])
+        self.assertTrue(all(not f.exists() for f in files), "restore continued after audit failed")
+        self.assertEqual(self.host.restore_job("job-audit-fail"), [])
+        self.assertTrue(all(f.is_file() for f in files))
+
+    def test_restore_failure_emits_outcome_without_registry_value_data(self):
+        key = r"HKCU\Software\Vendor\App"
+        secret = "private-token-123"
+        self.winreg.add("HKCU", 0, r"Software\Vendor\App", {"Token": (secret, self.winreg.REG_SZ)})
+        self.host.delete_registry_value(key, "Token", "job-conflict")
+        self.winreg.add("HKCU", 0, r"Software\Vendor\App", {"Token": ("newer-value", self.winreg.REG_SZ)})
+        events = []
+
+        def record(event, **fields):
+            events.append((event, fields))
+
+        problems = self.host.restore_job("job-conflict", on_event=record)
+        self.assertEqual(len(problems), 1)
+        self.assertEqual([event for event, _ in events], ["restore_attempt", "restore_outcome"])
+        self.assertEqual(events[1][1]["target"], key + r"\Token")
+        self.assertIs(events[1][1]["ok"], False)
+        self.assertIn("restore target already exists", events[1][1]["error"])
+        self.assertNotIn(secret, repr(events))
+        self.assertEqual(self.host.registry_values(key), {"Token": "newer-value"})
 
     def test_signature_helper_ignores_the_callers_environment(self):
         seen = {}
@@ -647,6 +988,28 @@ class WinHostLogic(unittest.TestCase):
         self.assertIn("x", w.store[("HKCU", 0, r"software\demomemo")])
         self.host.delete_registry_value(r"HKCU\Software\Plain\App", "Theme", "job-1")   # plain keys work as before
         self.assertEqual(self.host.registry_values(r"HKCU\Software\Plain\App"), {})
+
+    def test_restore_refuses_registry_key_changed_to_a_link(self):
+        w = self.winreg
+        key = r"HKCU\Software\DemoMemo"
+        w.add("HKCU", 0, r"Software\DemoMemo", {"Theme": ("dark", w.REG_SZ)})
+        record = self.host.delete_registry_value(key, "Theme", "job-link-restore")
+        w.store[("HKCU", 0, r"software\demomemo")]["SymbolicLinkValue"] = (
+            r"\Registry\User\S-1-5-21\Software\Other", w.REG_LINK)
+        with self.assertRaisesRegex(OSError, "link"):
+            self.host.restore(record)
+        self.assertNotIn("Theme", w.store[("HKCU", 0, r"software\demomemo")])
+
+    def test_restore_refuses_registry_key_below_an_ancestor_link(self):
+        w = self.winreg
+        key = r"HKCU\Software\Vendor\App"
+        w.add("HKCU", 0, r"Software\Vendor\App", {"Theme": ("dark", w.REG_SZ)})
+        record = self.host.delete_registry_value(key, "Theme", "job-ancestor-link")
+        w.store[("HKCU", 0, r"software\vendor")]["SymbolicLinkValue"] = (
+            r"\Registry\User\S-1-5-21\Software\Other", w.REG_LINK)
+        with self.assertRaisesRegex(OSError, "link"):
+            self.host.restore(record)
+        self.assertNotIn("Theme", w.store[("HKCU", 0, r"software\vendor\app")])
 
     def test_key_name_with_a_slash_is_opened_as_written(self):
         w = self.winreg

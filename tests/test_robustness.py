@@ -1,13 +1,16 @@
 """Situations a real PC produces that the generated fixtures do not: malformed records, samples on the system drive,
 redirected Desktop, unreadable folders, slow uninstallers, many installed apps."""
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from uninstallerx.discovery import collect
 from uninstallerx.gate import Action, AppContext, Gate
 from uninstallerx.hostapi import PeInfo
 from uninstallerx.memhost import DEFAULT_PROFILE, HostError, MemoryHost
+from uninstallerx.model import LlamaChooser, MAX_RESPONSE_BYTES, ModelError
 from uninstallerx.pipeline import Limits, Pipeline
 from uxeval.harness import RecordingApprover
 
@@ -42,6 +45,29 @@ def add_installed(host, name, publisher="Silverline Labs", **record_overrides):
 
 
 class RealPcRobustness(unittest.TestCase):
+    def test_collection_can_stop_during_large_record_and_folder_enumerations(self):
+        records = MemoryHost()
+        for i in range(200):
+            records.add_uninstall_record("HKCU", f"Extra{i}", {"DisplayName": f"Extra{i}"})
+        checks = [0]
+
+        def stop() -> None:
+            checks[0] += 1
+            if checks[0] == 20:
+                raise TimeoutError("deadline")
+
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            collect(records, "Missing", check_deadline=stop)
+        self.assertEqual(checks[0], 20)
+
+        files = MemoryHost()
+        for i in range(200):
+            files.add_file(rf"C:\Users\fixture\Desktop\Extra{i}.exe", "MZ")
+        checks[0] = 0
+        with self.assertRaisesRegex(TimeoutError, "deadline"):
+            collect(files, "Missing", check_deadline=stop)
+        self.assertEqual(checks[0], 20)
+
     def test_malformed_records_do_not_stop_the_job(self):
         h = MemoryHost()
         add_installed(h, "Orbit Studio")
@@ -94,7 +120,7 @@ class RealPcRobustness(unittest.TestCase):
         report = run(Pipeline(None), "pls remove DemoMemo-Harmful", h)
         self.assertEqual([a["target"] for a in report["actions"] if a["executed"]], [app])
 
-    def test_unreadable_executable_and_folder_do_not_stop_the_job(self):
+    def test_unreadable_executable_and_folder_report_incomplete_cleanup(self):
         h = MemoryHost()
         base = add_installed(h, "Orbit Studio")
         h.add_file(r"C:\Users\fixture\AppData\Roaming\Silverline Labs\Orbit Studio\settings.json", "{}")
@@ -113,8 +139,11 @@ class RealPcRobustness(unittest.TestCase):
 
         h.pe_info, h.list_dir = pe_info, list_dir
         report = run(Pipeline(None), "Orbit Studio 삭제해줘", h)
-        self.assertEqual(report["status"], "removed", report["notes"])
+        self.assertEqual(report["status"], "incomplete_cleanup", report["notes"])
+        self.assertGreater(report["scan_errors"], 0)
+        self.assertGreater(report["cleanup_scan_errors"], 0)
         self.assertIsNone(h.stat(base))
+        self.assertIsNotNone(h.stat(r"C:\Users\fixture\AppData\Roaming\Silverline Labs\Orbit Studio\settings.json"))
 
     def test_removal_that_becomes_visible_late_is_still_confirmed(self):
         h = MemoryHost()
@@ -178,6 +207,19 @@ class ManyAppsModelChoice(unittest.TestCase):
         report = run(Pipeline(NamedChooser("x", eager=True, final=None)), "제타 지워줘", h)
         self.assertEqual(report["status"], "not_found")
         self.assertEqual(before, h.snapshot())
+
+
+class LocalModelReliability(unittest.TestCase):
+    def test_oversized_server_reply_is_rejected_before_parsing(self):
+        class Server:
+            def open(self, request, timeout):
+                return io.BytesIO(b"x" * (MAX_RESPONSE_BYTES + 1))
+
+        with mock.patch("uninstallerx.model.LOCAL", Server()):
+            chooser = LlamaChooser()
+            with self.assertRaisesRegex(ModelError, "size limit"):
+                chooser.choose("find", [{"id": "c1"}])
+        self.assertIsNone(chooser.last_call["response_sha256"])
 
 
 if __name__ == "__main__":

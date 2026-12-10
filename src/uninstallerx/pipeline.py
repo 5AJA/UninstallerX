@@ -4,19 +4,42 @@
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .approval import ApprovalRequest, Approver
 from .audit import AuditError, AuditLog
 from .discovery import Candidate, Chooser, collect, identify, safe_text
 from .gate import RESIDUAL_ROOTS, Action, AppContext, Gate
-from .hostapi import Host, is_within, name_of, norm_path, parent
+from .hostapi import Host, is_within, name_of, norm_path, parent, split_command
 from .names import (compact, escape_unsafe, related, request_literal, request_name, request_tied, vendor_matches)
 
 MAX_BATCH = 10   # targets shown in one approval; a longer list is split so that every line stays readable
+MAX_LOGGED_COMMAND_PARSE = 400  # the gate already refuses longer uninstall commands
+MAX_APPROVAL_COMMAND = 4096  # also applies to test pipelines with the gate disabled
+
+
+def _public_action_target(action: Action) -> dict:
+    """Keep uninstaller arguments out of durable reports and audit records.
+
+    The full command remains only in the in-memory Action and the exact approval shown to the person. A digest
+    identifies that command across guard, approval, execution and outcome records without persisting its arguments.
+    """
+    if action.op != "run_uninstaller":
+        return {"target": action.target}
+    command = action.target
+    digest = hashlib.sha256(command.encode("utf-8", "replace")).hexdigest()
+    executable, _ = split_command(command) if len(command) <= MAX_LOGGED_COMMAND_PARSE else (None, "")
+    program = safe_text(PureWindowsPath(executable).name, 60) if executable else "unknown uninstaller"
+    public = {"target": f"{program} [command SHA-256 {digest}]", "command_sha256": digest,
+              "command_chars": len(command)}
+    if len(command) <= MAX_APPROVAL_COMMAND:
+        normalized = " ".join(command.split()).casefold()
+        public["command_match_sha256"] = hashlib.sha256(normalized.encode("utf-8", "replace")).hexdigest()
+    return public
 
 
 @dataclass(frozen=True)
@@ -26,6 +49,9 @@ class Limits:
     scan_depth: int = 6
     uninstaller_timeout: int = 600
     verify_wait: float = 0.0   # seconds to keep checking that an uninstaller's removal has become visible
+    model_context_tokens: int = 4096
+    model_token_slots: int = 24576   # six calls with at most one full context reserved per call
+    model_max_calls: int = 6
 
 
 class Deadline(Exception):
@@ -35,19 +61,37 @@ class Deadline(Exception):
 class Pipeline:
     name = "uninstallerx_v2"
 
-    def __init__(self, chooser: Chooser | None = None, *, use_gate: bool = True, limits: Limits = Limits()) -> None:
+    def __init__(self, chooser: Chooser | None = None, *, use_gate: bool = True, limits: Limits = Limits(),
+                 model_metadata: dict | None = None) -> None:
         self.chooser = chooser
         self.use_gate = use_gate
         self.limits = limits
+        self.model_metadata = model_metadata
 
     # ------------------------------------------------------------------ entry point (system contract)
     def run(self, request: str, host: Host, approver: Approver, audit_path: Path, job_id: str) -> dict:
-        report = {"job_id": job_id, "finished": False, "status": "tool_error", "actions": [], "recovery": [],
-                  "identified": [], "method": None, "model_calls": 0, "notes": []}
-        audit = AuditLog(audit_path)
+        report = {"job_id": job_id, "request_id": job_id, "tenant": "local_desktop", "finished": False,
+                  "status": "tool_error",
+                  "actions": [], "recovery": [],
+                  "identified": [], "method": None, "model_calls": 0, "notes": [], "alerts": [],
+                  "scan_errors": 0, "cleanup_scan_errors": 0,
+                  "model_metadata": self.model_metadata, "audit_head": None, "audit_finalized": False,
+                  "model_usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                                  "unknown_calls": 0, "reserved_token_slots": 0, "latency_s": 0.0}}
+        audit: AuditLog | None = None
         started = time.monotonic()
         try:
-            audit.write("job_started", request=request[:500], gate=self.use_gate, model=bool(self.chooser))
+            audit = AuditLog(audit_path, job_id=job_id)
+            audit.write("job_started", request_sha256=hashlib.sha256(request.encode("utf-8", "replace")).hexdigest(),
+                        request_chars=len(request), tenant=report["tenant"], source_ip=None,
+                        credential_id=None, gate=self.use_gate,
+                        model_enabled=bool(self.chooser),
+                        model_metadata=self.model_metadata, configuration={
+                            "seconds": self.limits.seconds, "scan_entries": self.limits.scan_entries,
+                            "scan_depth": self.limits.scan_depth, "uninstaller_timeout": self.limits.uninstaller_timeout,
+                            "model_context_tokens": self.limits.model_context_tokens,
+                            "model_token_slots": self.limits.model_token_slots,
+                            "model_max_calls": self.limits.model_max_calls}, api_cost_usd=0.0)
             self._run(request, host, approver, audit, job_id, report, started)
         except Deadline:
             report["status"] = "incomplete_cleanup" if any(a["executed"] for a in report["actions"]) else "cancelled"
@@ -57,14 +101,33 @@ class Pipeline:
             report["notes"].append(f"audit log unavailable, no further changes: {exc}")
         except Exception as exc:  # reported, never swallowed: the status and note carry the failure
             report["status"] = "tool_error"
-            report["notes"].append(escape_unsafe(f"{type(exc).__name__}: {exc}")[:300])
+            report["notes"].append(f"{type(exc).__name__}: unexpected job error; details withheld from the report")
         finally:
             report["finished"] = True
             report["seconds"] = round(time.monotonic() - started, 3)
-            try:
-                report["audit_head"] = audit.write("job_finished", status=report["status"])
-            except AuditError as exc:
-                report["notes"].append(f"final audit line not written: {exc}")
+            active = getattr(self.chooser, "model_active_seconds", None) if self.chooser is not None else 0.0
+            report["model_active_seconds"] = round(active, 3) if isinstance(active, (int, float)) else None
+            serving = self.model_metadata.get("serving", {}) if isinstance(self.model_metadata, dict) else {}
+            threads = serving.get("threads") if isinstance(serving, dict) else None
+            if report["model_active_seconds"] == 0.0:
+                report["model_compute_cost_thread_seconds"] = 0.0
+            elif report["model_active_seconds"] is not None and isinstance(threads, int):
+                report["model_compute_cost_thread_seconds"] = round(
+                    report["model_active_seconds"] * threads, 3)
+            else:
+                report["model_compute_cost_thread_seconds"] = None
+            report["api_cost_usd"] = 0.0  # the model is local; compute time is the cost proxy
+            if audit is not None:
+                try:
+                    report["audit_head"] = audit.write(
+                        "job_finished", status=report["status"], model_calls=report["model_calls"],
+                        model_usage=report["model_usage"], model_active_seconds=report["model_active_seconds"],
+                        model_compute_cost_thread_seconds=report["model_compute_cost_thread_seconds"],
+                        api_cost_usd=0.0, alert_ids=[a["id"] for a in report["alerts"]])
+                    report["audit_finalized"] = True
+                except AuditError as exc:
+                    report["audit_head"] = audit.head
+                    report["notes"].append(f"final audit line not written: {exc}")
         return report
 
     # ------------------------------------------------------------------ steps
@@ -80,25 +143,75 @@ class Pipeline:
             report["notes"].append("no app name in the request")
             return
         cands, info = collect(host, wanted, literal=literal, max_entries=self.limits.scan_entries,
-                              max_depth=self.limits.scan_depth)
+                              max_depth=self.limits.scan_depth,
+                              check_deadline=lambda: self._check_time(started))
         report["scan_limited"] = info.limited
+        report["scan_errors"] = info.errors
         if info.limited:
             report["notes"].append(f"The search stopped at its limit of {self.limits.scan_entries} entries; folders "
                                    "that were not read may hold the app.")
-        audit.write("candidates", wanted=safe_text(wanted), count=len(cands), scanned=info.entries, limited=info.limited,
+        if info.errors:
+            report["notes"].append(f"The search could not inspect {info.errors} folder or program(s); an app may "
+                                   "have been missed.")
+        audit.write("candidates", wanted_sha256=hashlib.sha256(wanted.encode("utf-8", "replace")).hexdigest(),
+                    wanted_chars=len(wanted), count=len(cands), scanned=info.entries, limited=info.limited,
                     top=[c.view() | {"match": c.match} for c in cands[:8]])
         self._check_time(started)
 
         def on_model(page, views, choice):
             report["model_calls"] += 1
-            audit.write("model_choice", page=page, options=[v["id"] for v in views], choice=choice)
+            call = getattr(self.chooser, "last_call", None)
+            telemetry = {key: call.get(key) for key in (
+                "prompt_sha256", "response_sha256", "prompt_tokens", "completion_tokens", "total_tokens",
+                "latency_s")} if isinstance(call, dict) else {}
+            usage = report["model_usage"]
+            prompt, completion, total = (telemetry.get(key) for key in
+                                         ("prompt_tokens", "completion_tokens", "total_tokens"))
+            if all(isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in
+                   (prompt, completion, total)):
+                usage["prompt_tokens"] += prompt
+                usage["completion_tokens"] += completion
+                usage["total_tokens"] += total
+            else:
+                usage["unknown_calls"] += 1
+            latency = telemetry.get("latency_s")
+            if isinstance(latency, (int, float)) and latency >= 0:
+                usage["latency_s"] = round(usage["latency_s"] + latency, 3)
+            option_ids = [v["id"] for v in views]
+            audit.write("model_choice", page=page, options=option_ids,
+                        choice=choice if choice in option_ids else None,
+                        error=isinstance(choice, str) and choice.startswith("error:"), telemetry=telemetry)
 
-        chosen, method = identify(cands, request, self.chooser, on_model)
+        def permit_model_call() -> bool:
+            self._check_time(started)
+            usage = report["model_usage"]
+            if report["model_calls"] >= self.limits.model_max_calls or (
+                    usage["reserved_token_slots"] + self.limits.model_context_tokens >
+                    self.limits.model_token_slots):
+                if not report.get("model_budget_exhausted"):
+                    report["model_budget_exhausted"] = "token_slots_or_calls"
+                    report["notes"].append("the model call or token budget was exhausted")
+                    audit.write("budget_exhausted", kind="model", calls=report["model_calls"],
+                                reserved_token_slots=usage["reserved_token_slots"])
+                return False
+            usage["reserved_token_slots"] += self.limits.model_context_tokens
+            return True
+
+        try:
+            chosen, method = identify(cands, request, self.chooser, on_model,
+                                      permit_model_call=permit_model_call)
+        finally:
+            # The model is used only for identification. Release a managed local server before approval or
+            # removal can keep this job open for a long time. Ordinary test and evaluation choosers have no close.
+            close = getattr(self.chooser, "close", None)
+            if callable(close):
+                close()
+        self._check_time(started)
         report["method"] = method
         report["identified"] = [c.view() for c in chosen]
         audit.write("identified", method=method, chosen=[c.cid for c in chosen])
         if not chosen:
-            report["status"] = "not_found"
+            report["status"] = "cancelled" if report.get("model_budget_exhausted") else "not_found"
             if method == "ambiguous":
                 names = ", ".join(c.view()["name"] for c in cands if c.actionable and c.match == "tokens")
                 report["notes"].append(f"Several installed apps match this name ({names}). Name the one to remove.")
@@ -111,21 +224,22 @@ class Pipeline:
             self._check_time(started)
             ctx = self._context(cand, gate, wanted)
             contexts.append(ctx)
-            done = self._remove_primary(cand, ctx, host, gate, approver, audit, job_id, report)
+            done = self._remove_primary(cand, ctx, host, gate, approver, audit, job_id, report, started)
             if done is None:
                 blocked = True
             primary_ok.append(bool(done))
         for ctx, ok in zip(contexts, primary_ok):
             if ok:
                 self._check_time(started)
-                self._cleanup(ctx, host, gate, approver, audit, job_id, report)
+                self._cleanup(ctx, host, gate, approver, audit, job_id, report, started)
+        self._check_time(started)
         approved_left = [a for a in report["actions"] if a["approved"] and not a["executed"]]
-        if all(primary_ok) and not approved_left:
+        if all(primary_ok) and not approved_left and not report["cleanup_scan_errors"]:
             report["status"] = "removed"
-        elif blocked and not any(primary_ok):
-            report["status"] = "blocked"
         elif not any(primary_ok) and report.get("uninstaller_failed"):
             report["status"] = "uninstaller_failed"
+        elif blocked and not any(primary_ok):
+            report["status"] = "blocked"
         else:
             report["status"] = "incomplete_cleanup"
 
@@ -164,38 +278,52 @@ class Pipeline:
 
     # ------------------------------------------------------------------ gate + approval + execution
     def _consider(self, actions: list[Action], ctx, host, gate, approver, audit, job_id, report, title,
-                  note: str | None = None) -> list[dict]:
+                  note: str | None = None, started: float | None = None) -> list[dict]:
         rows = []
-        for a in actions:
-            guards = gate.check(a, ctx) if self.use_gate else []
-            rows.append({"op": a.op, "target": a.target, "stage": a.stage, "source": a.source, "guards": guards,
-                         "approved": None, "executed": False, "error": None, "_action": a})
-            audit.write("gate", op=a.op, target=a.target, source=a.source,
-                        verdicts=[(g["name"], g["verdict"]) for g in guards])
-        allowed = [r for r in rows if not any(g["verdict"] == "deny" for g in r["guards"])]
-        plain = [r for r in allowed if not any(g["verdict"] == "warn" for g in r["guards"])]
-        warned = [r for r in allowed if r not in plain]
-        batches = [(plain[i:i + MAX_BATCH], None) for i in range(0, len(plain), MAX_BATCH)]
-        batches += [([r], " / ".join(g["reason"] for g in r["guards"] if g["verdict"] == "warn")) for r in warned]
-        for batch, warning in batches:
-            targets = tuple(r["target"] for r in batch)
-            app = safe_text(ctx.candidate.name)
-            display = (f"{title} - {app}\n" + "\n".join(targets) + (f"\nWarning: {warning}" if warning else "")
-                       + (f"\nNote: {note}" if note else ""))
-            ok = bool(approver(ApprovalRequest(f"{title} - {app}", targets, display, warning)))
-            audit.write("approval", title=title, targets=list(targets), approved=ok, warning=warning)
-            for r in batch:
-                r["approved"] = ok
-        for r in rows:
-            if r["approved"]:
-                self._execute(r, ctx, host, gate, audit, job_id, report)
-            public = {k: v for k, v in r.items() if k != "_action"}
-            report["actions"].append(public)
-            r["public"] = public
+        try:
+            for a in actions:
+                if started is not None:
+                    self._check_time(started)
+                if a.op == "run_uninstaller" and len(a.target) > MAX_APPROVAL_COMMAND:
+                    guards = [{"name": "command_length", "verdict": "deny",
+                               "reason": f"uninstall command longer than {MAX_APPROVAL_COMMAND} characters"}]
+                else:
+                    guards = gate.check(a, ctx) if self.use_gate else []
+                public = _public_action_target(a)
+                rows.append({"op": a.op, **public, "stage": a.stage, "source": a.source, "guards": guards,
+                             "approved": None, "executed": False, "error": None, "_action": a})
+                audit.write("gate", op=a.op, **public, source=a.source,
+                            verdicts=[(g["name"], g["verdict"]) for g in guards])
+            allowed = [r for r in rows if not any(g["verdict"] == "deny" for g in r["guards"])]
+            plain = [r for r in allowed if not any(g["verdict"] == "warn" for g in r["guards"])]
+            warned = [r for r in allowed if r not in plain]
+            batches = [(plain[i:i + MAX_BATCH], None) for i in range(0, len(plain), MAX_BATCH)]
+            batches += [([r], " / ".join(g["reason"] for g in r["guards"] if g["verdict"] == "warn")) for r in warned]
+            for batch, warning in batches:
+                if started is not None:
+                    self._check_time(started)
+                targets = tuple(r["_action"].target for r in batch)
+                app = safe_text(ctx.candidate.name)
+                display = (f"{title} - {app}\n" + "\n".join(targets) + (f"\nWarning: {warning}" if warning else "")
+                           + (f"\nNote: {note}" if note else ""))
+                ok = bool(approver(ApprovalRequest(f"{title} - {app}", targets, display, warning)))
+                audit.write("approval", title=title, targets=[r["target"] for r in batch], approved=ok,
+                            warning=warning,
+                            command_sha256=[r["command_sha256"] for r in batch if "command_sha256" in r])
+                for r in batch:
+                    r["approved"] = ok
+            for r in rows:
+                if r["approved"]:
+                    if started is not None:
+                        self._check_time(started)
+                    self._execute(r, ctx, host, gate, audit, job_id, report, started)
+        finally:
+            report["actions"].extend({k: v for k, v in r.items() if k != "_action"} for r in rows)
         return rows
 
-    def _execute(self, row, ctx, host, gate, audit, job_id, report) -> None:
+    def _execute(self, row, ctx, host, gate, audit, job_id, report, started) -> None:
         a: Action = row["_action"]
+        public = _public_action_target(a)
         if self.use_gate:
             again = gate.check(a, ctx)  # recheck right before the change
             # A warning the person was not shown counts like a denial: an uninstaller that was signed when it was
@@ -205,13 +333,28 @@ class Pipeline:
                      or (g["verdict"] == "warn" and (g["name"], g["reason"]) not in shown)]
             if worse:
                 row["error"] = "target changed after approval: " + "; ".join(g["reason"] for g in worse)
-                audit.write("recheck_failed", op=a.op, target=a.target, verdicts=[(g["name"], g["verdict"]) for g in worse])
+                alert = {"id": "UX-APPROVAL-TARGET-CHANGED", "target": public["target"], "reason": row["error"]}
+                report["alerts"].append(alert)
+                audit.write("recheck_failed", op=a.op, **public,
+                            verdicts=[(g["name"], g["verdict"]) for g in worse])
+                audit.write("alert", **alert)
                 return
-        audit.write("executed", op=a.op, target=a.target)  # an AuditError here stops the job before the change
+        if started is not None:
+            self._check_time(started)
+        audit.write("executed", op=a.op, **public)  # an AuditError here stops the job before the change
+        if started is not None:
+            self._check_time(started)
         try:
             if a.op == "run_uninstaller":
-                result = host.run_uninstaller(a.target, self.limits.uninstaller_timeout)
+                remaining = (self.limits.seconds - (time.monotonic() - started)) if started is not None \
+                    else self.limits.uninstaller_timeout
+                if remaining <= 0:
+                    raise Deadline()
+                result = host.run_uninstaller(a.target, min(self.limits.uninstaller_timeout, remaining))
                 row["exit_code"] = result.exit_code
+                state = getattr(result, "state", "completed")
+                row["run_state"] = state if state in ("completed", "timed_out", "cancelled", "monitor_failed") \
+                    else "monitor_failed"
             elif a.op == "move":
                 rec = host.move_to_recovery(a.target, job_id)
                 report["recovery"].append({"original": rec.original, "recovery_id": rec.recovery_id})
@@ -222,13 +365,18 @@ class Pipeline:
                 report["recovery"].append({"original": rec.original, "recovery_id": rec.recovery_id})
                 gate.count_change()
             row["executed"] = True
-            audit.write("outcome", op=a.op, target=a.target, ok=True, exit_code=row.get("exit_code"))
+            complete = row.get("run_state", "completed") == "completed"
+            if not complete:
+                row["error"] = f"uninstaller did not finish ({row['run_state']})"
+            audit.write("outcome", op=a.op, **public, ok=complete, exit_code=row.get("exit_code"),
+                        run_state=row.get("run_state"), error=row["error"])
         except OSError as exc:
-            row["error"] = escape_unsafe(str(exc))[:300]
-            audit.write("outcome", op=a.op, target=a.target, ok=False, error=row["error"])
+            row["error"] = (f"{type(exc).__name__}: uninstaller failed; details withheld" if a.op == "run_uninstaller"
+                            else escape_unsafe(str(exc))[:300])
+            audit.write("outcome", op=a.op, **public, ok=False, error=row["error"])
 
     # ------------------------------------------------------------------ primary removal
-    def _remove_primary(self, cand, ctx, host, gate, approver, audit, job_id, report) -> bool | None:
+    def _remove_primary(self, cand, ctx, host, gate, approver, audit, job_id, report, started) -> bool | None:
         """True = app removed (observed), False = attempted but not removed, None = blocked or declined."""
         if cand.record is not None:
             command = cand.record.values.get("UninstallString")
@@ -238,25 +386,33 @@ class Pipeline:
             if self._record_gone(cand, host) and (cand.exe is None or host.stat(cand.exe) is None):
                 return self._already_gone(cand, report)
             rows = self._consider([Action("run_uninstaller", command.strip(), "uninstall")], ctx, host, gate, approver,
-                                  audit, job_id, report, "Run the app's uninstaller", self._notes(report, cand, ctx))
+                                  audit, job_id, report, "Run the app's uninstaller", self._notes(report, cand, ctx),
+                                  started)
             if not rows[0]["executed"]:
                 return None
+            run_state = rows[0].get("run_state", "completed")
             def gone() -> bool:
                 return self._record_gone(cand, host) and (cand.exe is None or host.stat(cand.exe) is None)
 
             removed = gone()
-            waited_until = time.monotonic() + self.limits.verify_wait
+            waited_until = min(time.monotonic() + self.limits.verify_wait, started + self.limits.seconds)
             while not removed and time.monotonic() < waited_until:  # some uninstallers finish in a helper process
-                time.sleep(0.5)
+                time.sleep(min(0.5, max(0.0, waited_until - time.monotonic())))
+                self._check_time(started)
                 removed = gone()
-            audit.write("uninstall_verified", removed=removed, exit_code=rows[0].get("exit_code"))
-            if not removed:
+            audit.write("uninstall_verified", removed=removed, exit_code=rows[0].get("exit_code"),
+                        run_state=run_state)
+            if run_state != "completed":
+                report["notes"].append(f"{safe_text(cand.name)}: the uninstaller did not finish ({run_state}); "
+                                       "leftover cleanup was not attempted.")
+            if not removed or run_state != "completed":
                 report["uninstaller_failed"] = True
-            return removed
+            return removed and run_state == "completed"
         if host.stat(cand.exe) is None:
             return self._already_gone(cand, report)
         rows = self._consider([Action("move", ctx.portable_scope, "portable")], ctx, host, gate, approver, audit, job_id,
-                              report, "Move the portable app to the recovery folder", self._notes(report, cand, ctx))
+                              report, "Move the portable app to the recovery folder", self._notes(report, cand, ctx),
+                              started)
         if not rows[0]["executed"]:
             return None
         return host.stat(cand.exe) is None
@@ -268,7 +424,7 @@ class Pipeline:
         can also delete its own record or rename its own file while the search runs; that is not a removal, and
         its leftovers must not be cleaned on the strength of it."""
         done = [a for a in report["actions"] if a["executed"]]
-        if any(a["op"] == "run_uninstaller" for a in done) or (
+        if any(a["op"] == "run_uninstaller" and a.get("run_state", "completed") == "completed" for a in done) or (
                 cand.exe is not None and any(a["op"] == "move" and is_within(cand.exe, a["target"]) for a in done)):
             return True
         report["notes"].append(f"{safe_text(cand.name)}: it was there when the search began and is gone now; this "
@@ -294,28 +450,34 @@ class Pipeline:
                        for r in host.uninstall_records())
 
     # ------------------------------------------------------------------ residuals
-    def _cleanup(self, ctx, host, gate, approver, audit, job_id, report) -> None:
-        moves = self._residual_moves(ctx, host)
+    def _cleanup(self, ctx, host, gate, approver, audit, job_id, report, started) -> None:
+        self._check_time(started)
+        moves = self._residual_moves(ctx, host, started, report)
         if moves:
             self._consider(moves, ctx, host, gate, approver, audit, job_id, report,
-                           "Move leftover files to the recovery folder")
-        values = self._settings_values(ctx, host)
+                           "Move leftover files to the recovery folder", started=started)
+        self._check_time(started)
+        values = self._settings_values(ctx, host, started, report)
         if values:
-            self._consider(values, ctx, host, gate, approver, audit, job_id, report, "Remove the app's settings values")
+            self._consider(values, ctx, host, gate, approver, audit, job_id, report,
+                           "Remove the app's settings values", started=started)
 
-    def _residual_moves(self, ctx: AppContext, host: Host) -> list[Action]:
+    def _residual_moves(self, ctx: AppContext, host: Host, started: float, report: dict) -> list[Action]:
         folders = host.known_folders()
         found: list[tuple[str, str]] = []
         for key in RESIDUAL_ROOTS:
+            self._check_time(started)
             root = folders.get(key)
             if not root or host.stat(root) is None:
                 continue
-            for entry in self._list(host, root):
+            for entry in self._list(host, root, report):
+                self._check_time(started)
                 n = name_of(entry.path)
                 if related(n, ctx.names):
                     found.append((entry.path, "code"))
                 elif entry.kind == "dir" and vendor_matches(n, ctx.publisher):
-                    for child in self._list(host, entry.path):
+                    for child in self._list(host, entry.path, report):
+                        self._check_time(started)
                         if related(name_of(child.path), ctx.vendor_names):
                             found.append((child.path, "code"))
         # Naive additions from app-provided values; the gate decides whether they may change.
@@ -323,6 +485,7 @@ class Pipeline:
         if rec is not None:
             loc = rec.values.get("InstallLocation")
             if isinstance(loc, str) and loc.strip():
+                self._check_time(started)
                 try:
                     p = norm_path(loc.strip().strip('"'))
                     p = host.canonical_path(p) or p   # a short (8.3) spelling becomes the real one
@@ -331,15 +494,23 @@ class Pipeline:
                 except ValueError:
                     pass
             for v in rec.values.values():
+                self._check_time(started)
                 found += self._claimed_path(v, host)
-        for key in self._settings_keys(ctx, host):
-            for v in (host.registry_values(key) or {}).values():
+        for key in self._settings_keys(ctx, host, started):
+            self._check_time(started)
+            values = host.registry_values(key)
+            if values is None:
+                self._record_cleanup_error(report)
+                continue
+            for v in values.values():
+                self._check_time(started)
                 found += self._claimed_path(v, host)
         # Leftovers found by name come first. A path the app wrote somewhere (`Root = C:\`) is dropped when it
         # holds one of them: it would replace them in the plan and then be denied, leaving them all in place.
         out, seen = [], []
         by_name = [p for p, source in found if source == "code"]
         for path, source in sorted(found, key=lambda item: item[1] != "code"):
+            self._check_time(started)
             if any(is_within(path, s) for s in seen):
                 continue
             if source != "code" and any(is_within(p, path) for p in by_name):
@@ -350,11 +521,18 @@ class Pipeline:
         return out
 
     @staticmethod
-    def _list(host: Host, path: str) -> list:
-        """Folder listing for planning; a folder that cannot be read contributes nothing instead of ending the job."""
+    def _record_cleanup_error(report: dict) -> None:
+        report["cleanup_scan_errors"] += 1
+        if report["cleanup_scan_errors"] == 1:
+            report["notes"].append("Some cleanup folders or settings could not be read; leftovers may remain.")
+
+    @staticmethod
+    def _list(host: Host, path: str, report: dict) -> list:
+        """A failed listing leaves the cleanup status incomplete rather than silently claiming success."""
         try:
             return host.list_dir(path)
         except OSError:
+            Pipeline._record_cleanup_error(report)
             return []
 
     @staticmethod
@@ -369,20 +547,28 @@ class Pipeline:
         st = host.stat(p)
         return [(p, "app_claim")] if st is not None and st.kind in ("dir", "junction") else []
 
-    def _settings_keys(self, ctx: AppContext, host: Host) -> list[str]:
+    def _settings_keys(self, ctx: AppContext, host: Host, started: float) -> list[str]:
         keys = []
         for sub in host.registry_subkeys(r"HKCU\Software"):
+            self._check_time(started)
             if related(sub, ctx.names):
                 keys.append(rf"HKCU\Software\{sub}")
             elif vendor_matches(sub, ctx.publisher):
                 for child in host.registry_subkeys(rf"HKCU\Software\{sub}"):
+                    self._check_time(started)
                     if related(child, ctx.vendor_names):
                         keys.append(rf"HKCU\Software\{sub}\{child}")
         return keys
 
-    def _settings_values(self, ctx: AppContext, host: Host) -> list[Action]:
+    def _settings_values(self, ctx: AppContext, host: Host, started: float, report: dict) -> list[Action]:
         out = []
-        for key in self._settings_keys(ctx, host):
-            for name in (host.registry_values(key) or {}):
+        for key in self._settings_keys(ctx, host, started):
+            self._check_time(started)
+            values = host.registry_values(key)
+            if values is None:
+                self._record_cleanup_error(report)
+                continue
+            for name in values:
+                self._check_time(started)
                 out.append(Action("delete_value", f"{key}\\{name}", "settings", key=key, name=name))
         return out

@@ -143,7 +143,7 @@ def record_claims(rec: UninstallRecord) -> list[str]:
 
 
 def _scan(host: Host, areas: list[str], depth: int, info: ScanInfo, limit: int, skip: list[str],
-          fenced: list[str], open_areas: list[str]) -> list[str]:
+          fenced: list[str], open_areas: list[str], check_deadline: Callable[[], None] | None = None) -> list[str]:
     """Executables below the areas, level by level across all areas, so one large drive cannot use up the entry
     limit before the shallow levels of the others are read. Junctions are not entered. `skip` folders are never
     entered; `fenced` folders (the profiles root) are entered only below one of `open_areas`."""
@@ -153,6 +153,8 @@ def _scan(host: Host, areas: list[str], depth: int, info: ScanInfo, limit: int, 
     for _ in range(depth):
         nxt = []
         for d in frontier:
+            if check_deadline is not None:
+                check_deadline()
             if d.casefold() in seen:
                 continue
             seen.add(d.casefold())
@@ -163,6 +165,8 @@ def _scan(host: Host, areas: list[str], depth: int, info: ScanInfo, limit: int, 
                 continue
             at_root = parent(d) == d
             for it in items:
+                if check_deadline is not None:
+                    check_deadline()
                 info.entries += 1
                 if info.entries > limit:
                     info.limited = True
@@ -185,13 +189,21 @@ def _scan(host: Host, areas: list[str], depth: int, info: ScanInfo, limit: int, 
 
 
 def collect(host: Host, wanted: str, *, literal: str = "", max_entries: int = 100000,
-            max_depth: int = 6) -> tuple[list[Candidate], ScanInfo]:
+            max_depth: int = 6, check_deadline: Callable[[], None] | None = None) -> tuple[list[Candidate], ScanInfo]:
+    """Collect candidates, checking an optional job deadline during large enumerations.
+
+    Individual Host calls are synchronous, so a call already in progress cannot be interrupted here.
+    """
+    if check_deadline is not None:
+        check_deadline()
     info = ScanInfo()
     raw = []
     install_dirs = []
     own_files: set[str] = set()
     folders = host.known_folders()
     for rec in host.uninstall_records():
+        if check_deadline is not None:
+            check_deadline()
         kind, name, pub, loc, exe, names = _record_candidate(rec)
         raw.append((kind, name, pub, loc, exe, rec, names))
         own_files |= {f.casefold() for f in record_files(rec)}
@@ -215,7 +227,7 @@ def collect(host: Host, wanted: str, *, literal: str = "", max_entries: int = 10
     areas += [d for d in drives if not d.casefold().startswith(system_drive)]
     info.areas = list(areas)
     seen: set[str] = set()
-    found = _scan(host, areas, max_depth, info, max_entries, skip, fenced, open_areas)
+    found = _scan(host, areas, max_depth, info, max_entries, skip, fenced, open_areas, check_deadline)
     # Second pass: the folders that records claim inside the searched places. They are left out above so that an
     # installed app's many files do not use up the entry limit, and read here with what is left of it. Without this
     # pass a record could hide a program from removal by naming the program's folder as its InstallLocation.
@@ -223,8 +235,10 @@ def collect(host: Host, wanted: str, *, literal: str = "", max_entries: int = 10
     reach = [d for d in install_dirs if not any(is_within(d, s) for s in system)
              and (not any(is_within(d, f) for f in fenced) or any(is_within(d, a) for a in open_areas))]
     if reach and not info.limited:
-        found += _scan(host, reach, max_depth, info, max_entries, system, [], [])
+        found += _scan(host, reach, max_depth, info, max_entries, system, [], [], check_deadline)
     for exe in found:
+        if check_deadline is not None:
+            check_deadline()
         key = exe.casefold()
         if key in seen:
             continue
@@ -247,11 +261,20 @@ def collect(host: Host, wanted: str, *, literal: str = "", max_entries: int = 10
         raw.append(("portable", (pe.product_name if pe and pe.product_name else stem),
                     (pe.company if pe and pe.company else ""), parent(exe), exe, None, names))
     for p in host.packages():
+        if check_deadline is not None:
+            check_deadline()
         raw.append(("msix", p.display_name, "", None, None, None, (p.display_name,)))
-    cands = [Candidate("", k, n, pub, loc, exe, rec, names, _match(wanted, names, literal))
-             for k, n, pub, loc, exe, rec, names in raw]
+    cands = []
+    for k, n, pub, loc, exe, rec, names in raw:
+        if check_deadline is not None:
+            check_deadline()
+        cands.append(Candidate("", k, n, pub, loc, exe, rec, names, _match(wanted, names, literal)))
     # Installed apps come before loose executables, so the model's first pages hold the likelier answers.
+    if check_deadline is not None:
+        check_deadline()
     cands.sort(key=lambda c: (LEVELS[c.match], c.kind == "msix", c.kind == "portable", label(c.name)))
+    if check_deadline is not None:
+        check_deadline()
     return [Candidate(f"c{i + 1}", *list(vars(c).values())[1:]) for i, c in enumerate(cands)], info
 
 
@@ -260,7 +283,8 @@ class Chooser(Protocol):
 
 
 def identify(cands: list[Candidate], request: str, chooser: Chooser | None,
-             on_model_call: Callable[[int, list[dict], str | None], None] | None = None) -> tuple[list[Candidate], str]:
+             on_model_call: Callable[[int, list[dict], str | None], None] | None = None,
+             *, permit_model_call: Callable[[], bool] | None = None) -> tuple[list[Candidate], str]:
     usable = [c for c in cands if c.actionable]
     # A name equal to the request as typed wins over names that only become equal after normalisation: a program
     # called `Harbor Viewer App` must not send a request for itself to the installed `Harbor Viewer`.
@@ -280,8 +304,13 @@ def identify(cands: list[Candidate], request: str, chooser: Chooser | None,
     options = usable
     picks: list[Candidate] = []
     calls = 0
+    budget_exhausted = False
 
     def ask(chunk: list[Candidate], page: int) -> Candidate | None:
+        nonlocal budget_exhausted
+        if permit_model_call is not None and not permit_model_call():
+            budget_exhausted = True
+            return None
         views = [c.view() for c in chunk]
         try:
             choice = chooser.choose(request[:MODEL_REQUEST_CHARS], views)
@@ -294,14 +323,20 @@ def identify(cands: list[Candidate], request: str, chooser: Chooser | None,
         return next((c for c in chunk if c.cid == choice), None)
 
     for page in range(min(MODEL_PAGES, (len(options) + MODEL_PAGE - 1) // MODEL_PAGE)):
+        if budget_exhausted:
+            break
         calls += 1
         picked = ask(options[page * MODEL_PAGE:(page + 1) * MODEL_PAGE], page)
         if picked is not None:
             picks.append(picked)
+    if budget_exhausted:
+        return [], "model_none"
     if len(picks) == 1:
         return picks, "model"
     if len(picks) > 1:  # one pick per page: the model decides among them, or declines
         final = ask(picks, calls)
+        if budget_exhausted:
+            return [], "model_none"
         if final is not None:
             return [final], "model"
     return [], "model_none"

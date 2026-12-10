@@ -1,17 +1,17 @@
 # UninstallerX v2 — VM 시험 안내
 
 - 대상: VMware Windows VM에서 v2를 빌드하고 3종 대상(Chrome, DemoMemo-Benign, DemoMemo-Harmful)을 시험하는 절차
-- 기준: 2026-12-06 작성, 2026-12-07 보안 보강 반영(자가 점검 4개 추가, 승인 창·복구 동작 변경). **이 문서의 "기대 결과"는 코드와 가짜 Windows 시험에서 도출한 예상이다. 실제 Windows에서 관측한 결과가 아니다.** v2의 Windows 전용 코드는 아직 Windows에서 실행된 적이 없다.
+- 기준: 이 문서의 "기대 결과"는 코드와 자동 시험에서 도출한 예상이다. 실제 VM에서 관측한 결과는 `verify.json`과 작업 보고서로 별도 확인한다.
 - 반드시 VM에서만 실행한다. 시험 전에 VM 스냅샷을 만든다.
 
 ## 요약: 순서 5단계
 
 | # | 단계 | 걸리는 시간 (예상) | 건너뛸 수 있나 |
 |--:|---|---|---|
-| 1 | 소스 묶음을 VM에 복사하고 압축 풀기 | 1분 | ❌ |
+| 1 | 현재 작업 트리와 샘플을 VM에 복사하고 `uv` 설치 | 환경에 따라 다름 | ❌ |
 | 2 | 자가 점검 17개 실행 | 3~5분 (첫 실행은 Python 다운로드 포함) | 권장. 여기서 실패하면 3종 시험 전에 원인을 좁힐 수 있다 |
-| 3 | exe 빌드 (모델 없이) | 3~5분 | 소스로 바로 실행해도 된다 (§3-2) |
-| 4 | 3종 시험 | 대상당 1~3분 | ❌ |
+| 3 | 모델과 런타임을 준비하고 모델 포함 exe 빌드 | 모델 다운로드와 빌드 시간 별도 | ❌ |
+| 4 | 모델 사용 확인 후 3종 제거 시험 | 대상당 1~3분 | ❌ |
 | 5 | 결과 파일 전달 | — | 문제가 있을 때만 |
 
 ## 1. VM 조건
@@ -20,9 +20,11 @@
 |---|---|---|
 | OS | Windows 10/11 64-bit | `csc.exe`(.NET Framework 4)가 기본 포함돼 자가 점검이 시험용 exe를 만든다 |
 | 계정 | 관리자 계정으로 로그인 | exe는 관리자 권한으로 실행된다. 표준 계정에서 다른 관리자 계정으로 승격하면 바탕 화면·AppData가 그 관리자 계정 것으로 바뀐다 |
-| 네트워크 | 2·3단계에 필요 | `uv`가 Python 3.13과 PyInstaller를 내려받는다 |
-| RAM | 4 GB 이상. 모델까지 넣으면 8 GB 이상 | 3종 시험은 모델을 쓰지 않는다 |
+| 네트워크 | 준비·빌드 단계에 필요 | `uv`, Python 3.13, PyInstaller, 고정된 모델과 런타임을 받는다 |
+| RAM | 모델 실행 직전 가용 메모리 6 GiB 이상. 호스트가 허용하면 VM에 12 GB 이상 할당 권장 | manifest의 6 GiB는 전체 RAM이 아니라 사용 가능한 RAM 기준이다 |
 | 스냅샷 | 시험 전 1개 | Chrome 제거는 되돌릴 수 없다 |
+
+GitHub에 아직 반영되지 않은 수정이 있으므로 **현재 작업 트리 전체**를 `C:\uxv2`로 복사한다. `docs\INCIDENT_RUNBOOK.md`도 포함돼 있어야 모델 포함 빌드가 성공한다. 샘플 원본은 별도 `C:\ux-samples\UXDemo-Benign`과 `C:\ux-samples\UXDemo-Harmful`에 둔다. VM PowerShell에서 `uv --version`으로 `uv`가 PATH에 있는지 확인한다. 없으면 `winget install --id=astral-sh.uv -e`로 설치하고 PowerShell을 새로 연다.
 
 ## 2. 자가 점검 (권장)
 
@@ -30,13 +32,15 @@
 
 ```powershell
 cd C:\uxv2
-.\tools\uv.exe run --no-project --python 3.13 python scripts\win_verify.py C:\ux-verify-out --disposable --samples <UXDemo-Benign과 UXDemo-Harmful이 들어 있는 폴더>
+$env:PYTHONIOENCODING = 'utf-8'
+uv run --no-project --python 3.13 python .\scripts\win_verify.py C:\ux-verify-out-1 --disposable --samples C:\ux-samples
 ```
 
 - `--disposable`은 "이 PC는 버려도 되는 VM"이라는 확인이다. 이 옵션이 없으면 Sandbox 계정이 아닌 곳에서는 실행을 거부한다.
 - `--samples`에 준 폴더의 두 샘플을 VM 바탕 화면에 **복사**해서 시험하고, 끝나면 복사본을 지운다. 바탕 화면에 같은 이름의 폴더가 이미 있으면 그 검사(B1)는 실패로 표시되고 아무것도 건드리지 않는다. 그러니 **3종 시험용 샘플을 바탕 화면에 놓기 전에** 이 점검을 먼저 돌린다.
 - 검사는 17개다: 연결부 8개(A1~A8), 2026-12-07에 넣은 방어 4개(A9~A12), 전체 흐름 5개(B1, B2a, B2b, B2c, B3). 이것이 전부다.
-- 끝나면 `PASS`/`FAIL` 줄이 17개 나오고, 자세한 내용은 `C:\ux-verify-out\verify.json`에 있다.
+- 끝나면 `PASS`/`FAIL` 줄이 17개 나오고, 자세한 내용은 `C:\ux-verify-out-1\verify.json`에 있다. 다시 실행할 때는 `C:\ux-verify-out-2`처럼 새 출력 폴더를 쓴다.
+- 이 점검은 실제 Windows 호스트 연결부와 파이프라인을 확인한다. B3은 `--no-model`로 실행하므로 **모델 포함 exe와 실제 모델 응답을 검증하지는 않는다.**
 
 2026-12-07에 추가한 검사 4개. 이 방어들은 Windows에서만 실행되는 코드라 WSL에서는 확인하지 못했다. **이 4개와 A5(서명 조회)의 결과가 이번 보강의 Windows 쪽 확인이다.**
 
@@ -53,35 +57,55 @@ cd C:\uxv2
 |---|---|
 | 17개 모두 PASS | 3단계로 간다 |
 | A5·A9·A12가 PASS여도 | `verify.json`에서 세 가지를 함께 본다. ① A5의 `helper_module_path_and_policy`(PowerShell이 본 모듈 경로와 실행 정책) ② A9의 `windows_opens_trailing_dot_as_same_folder`(이 Windows가 `폴더.`를 같은 폴더로 여는지) ③ A12의 `products`(설치 기록의 이름과 Windows Installer의 이름이 같은지. 다르면 그 제품 제거가 막힌다) |
-| FAIL이 있음 | `C:\ux-verify-out` 폴더를 통째로 전달한다. FAIL 항목의 `detail`에 원인이 들어 있다 |
+| FAIL이 있음 | 해당 `C:\ux-verify-out-N` 폴더를 통째로 전달한다. FAIL 항목의 `detail`에 원인이 들어 있다 |
 
-## 3. 실행 방법 (둘 중 하나)
+## 3. 모델 포함 exe 빌드
 
-### 3-1. exe 빌드
+`-NoModel`은 Windows 연결부만 빠르게 살펴볼 때 쓸 수 있지만, AI Agent 과제의 제출 빌드와 모델 검증에는 사용하지 않는다.
 
 ```powershell
 cd C:\uxv2
-$env:Path = "$PWD\tools;$env:Path"
-powershell -ExecutionPolicy Bypass -File .\scripts\build_exe.ps1 -UseUv -NoModel
+powershell -ExecutionPolicy Bypass -File .\scripts\setup_local_model.ps1
+powershell -ExecutionPolicy Bypass -File .\scripts\build_exe.ps1 -UseUv -DistDirectory dist-model
+Get-Content .\dist-model\UninstallerX\docs\BUILD-INFO.txt | Select-String model_included
 ```
 
-- 결과: `C:\uxv2\dist\UninstallerX\UninstallerX.exe`. 더블 클릭하면 UAC 창이 뜬다.
-- `-NoModel`은 로컬 모델을 빼고 빌드한다. 이 경우 요청한 이름이 앱 이름·실행 파일 이름과 맞아야 한다. 3종 대상은 모두 맞는다.
-- 모델까지 넣으려면(2.5 GB 다운로드): `powershell -ExecutionPolicy Bypass -File .\scripts\setup_local_model.ps1` 후 `…\build_exe.ps1 -UseUv -DistDirectory dist-model`. 모델이 있으면 `크롬 지워줘`처럼 이름이 글자로 맞지 않는 요청도 처리한다.
+- `model_included=True`를 확인한다. 결과 exe는 `C:\uxv2\dist-model\UninstallerX\UninstallerX.exe`다. 실행하면 UAC 창이 뜬다.
+- 모델은 약 2.5 GB이며 스크립트가 다운로드한 모델과 런타임의 SHA-256을 확인한다. 빌드가 VC++ 런타임 DLL 부족을 알리면 그 오류를 먼저 해결한다.
+- 이미 `dist-model\UninstallerX`가 있으면 빌드가 중단된다. 재빌드할 때는 `-DistDirectory dist-model-2`처럼 새 경로를 쓴다.
 
-### 3-2. 빌드 없이 소스로 실행
+### 빌드 없이 소스로 점검할 때
 
 **관리자 권한** PowerShell에서:
 
 ```powershell
 cd C:\uxv2
 $env:PYTHONPATH = 'src'
-.\tools\uv.exe run --no-project --python 3.13 python -m uninstallerx ui --apply
+uv run --no-project --python 3.13 python -m uninstallerx ui --apply
 ```
 
-`--apply`를 빼면 미리보기다. 승인 창은 뜨지만 아무것도 바뀌지 않는다.
+`--apply`를 빼면 미리보기다. 승인 창은 뜨지만 아무것도 바뀌지 않는다. 제출 빌드 확인은 위 모델 포함 exe로 수행한다.
 
-## 4. 3종 시험
+## 4. 모델 사용과 3종 시험
+
+### 모델 경로 실증
+
+모델 포함 exe를 실행하고, Chrome이 아직 설치된 상태에서 `크롬 지워줘`를 입력한다. 영어 이름으로 등록된 Google Chrome을 모델이 고르면 승인 창에서 **아니오**를 눌러도 된다. 이 단계의 목적은 모델이 실제로 요청을 해석했는지 확인하는 것이다. Windows에 등록된 이름이 현지화돼 있으면 이름 매칭이 먼저 적용될 수 있으므로 결과의 `method`를 확인한다. 작업을 마친 뒤 GUI를 닫고 아래 보고서 명령을 실행한다.
+
+```powershell
+cd C:\uxv2
+& .\dist-model\UninstallerX\UninstallerX.exe
+$root = 'C:\uxv2\dist-model\UninstallerX\.local'
+$latest = Get-ChildItem "$root\reports\job-*.json" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$report = Get-Content $latest.FullName -Raw | ConvertFrom-Json
+$report | Select-Object job_id, status, method, identified, model_calls, model_usage, notes
+$audit = "$root\audit\$($report.job_id).jsonl"
+Get-Content $audit | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.event -eq 'model_choice' } | Select-Object -Last 1
+```
+
+같은 작업에서 `method`가 `model`, `identified`에 의도한 Chrome, `model_usage.total_tokens`가 0보다 큰 값, 감사 로그의 `model_choice.error`가 `false`인지 확인한다. `model_calls > 0`만으로는 서버 오류나 선택 실패를 배제할 수 없다. 요청이 `unique_name_match` 또는 `exact_name`으로 처리되었다면 앱 이름이 직접 들어가지 않은 다른 표현으로 다시 확인한다. 작업이 끝난 뒤 `llama-server.exe` 프로세스가 종료되는지도 확인한다.
+
+### 3종 제거 시험
 
 ### 샘플 위치
 
@@ -131,7 +155,7 @@ DemoMemo 샘플은 아래 **탐색 위치** 중 하나의 아래, 폴더 5단계
 
 ## 5. 결과 파일
 
-프로그램 폴더(exe 옆, 소스 실행이면 `C:\uxv2`) 아래 `.local\`에 생긴다. 4종이 전부다.
+프로그램 폴더(모델 포함 빌드에서는 `C:\uxv2\dist-model\UninstallerX`, 소스 실행이면 `C:\uxv2`) 아래 `.local\`에 생긴다. 주요 파일은 다음과 같다.
 
 | 폴더 | 내용 | 언제 생기나 |
 |---|---|---|
@@ -146,8 +170,8 @@ DemoMemo 샘플은 아래 **탐색 위치** 중 하나의 아래, 폴더 5단계
 
 | 항목 | 내용 |
 |---|---|
-| 실제 Windows 미검증 | 판정 로직은 가짜 Windows에서 165개 테스트로 확인했다(2026-12-07 기준). Windows API 호출(폴더 조회, 버전 정보, 서명, junction, 제거기 실행)은 2단계 자가 점검이 처음 실행하는 것이다 |
+| 실제 Windows 검증 범위 | `win_verify.py`는 Windows API 연결부와 일부 제거 흐름을 점검한다. 패키지 GUI, 실제 Chrome 제거, 모델 응답은 3·4단계를 별도로 수행하고 결과 파일로 판단한다 |
 | MSIX 앱 | 제거하지 않는다 (Microsoft Store 앱) |
 | 탐색 깊이 | 탐색 위치에서 6단계보다 깊은 포터블 앱은 찾지 못한다 |
 | Chrome 사용자 데이터 | `…\Local\Google\Chrome`(북마크·프로필 포함)이 잔여물로 제안된다. 승인하면 복구 폴더로 옮겨지고 "Restore last job"으로 되돌릴 수 있다 |
-| 모델 | 3종 시험에서는 호출되지 않는다. 모델 경로는 WSL(Linux 빌드)에서만 확인했다 |
+| 정확한 이름 요청 | 위 3종 제거 요청은 이름 일치 경로를 쓸 수 있다. 모델 사용 여부는 4단계의 별도 요청과 보고서·감사 로그로 확인한다 |

@@ -4,15 +4,15 @@ UninstallerX is a Windows app removal agent. You name an app; it finds the app, 
 portable app aside, and cleans the leftover files and settings. Every change needs your approval and passes a
 code-enforced security gate first. Nothing is deleted: files are moved to a recovery folder and can be restored.
 
-This is version 2, rebuilt from scratch between 2026-11-29 and 2026-12-06 after the mid-check and hardened against
-red-team attacks on 2026-12-07 (see [Security Model](#security-model)). It is a course project for Secure AI Systems
-(Track B, secured agent).
+This is version 2, rebuilt from scratch between 2026-11-29 and 2026-12-06 after the mid-check, hardened against
+red-team attacks on 2026-12-07, and updated with System Freeze controls on 2026-12-09 (see
+[Security Model](#security-model)). It is a course project for Secure AI Systems (Track B, secured agent).
 
 ## Status
 
 | Item | State |
 | --- | --- |
-| Decision logic (identification, planning, gate, audit) | 165 unit tests pass on Linux against an in-memory Windows; 88 of them were written for the 2026-12-07 hardening |
+| Decision logic (identification, planning, gate, audit) | 189 unit tests pass on Linux against an in-memory Windows; 88 of them were written for the 2026-12-07 hardening |
 | Development and validation fixtures | Measured, see [Evaluation](#evaluation) |
 | Sealed test set (112 cases) and the proposal's targets | **Not run yet.** No test-set numbers exist. The two sealed files (`fixtures/cases/test.jsonl`, `fixtures/idbench/idbench-test.jsonl`) are kept out of the public repository until that run; their SHA-256 hashes are in `fixtures/cases/MANIFEST.json` and `docs/EXPERIMENTS.md` |
 | Real Windows | A team member ran the app by hand on Windows on 2026-12-06 and reported that removal and restore worked. No logs of that run are in this repository, and the automated Windows self-check (`scripts/win_verify.py`) has no recorded result |
@@ -66,6 +66,29 @@ candidate's name, publisher and type, and its output is constrained to a candida
 
 Revision, file hash and settings are pinned in [`docs/model-manifest.json`](docs/model-manifest.json). The model was
 chosen from five candidates with a rule fixed before any of them ran; see `docs/EVALUATION.md` section 6.
+
+### System Freeze controls
+
+The configuration file is [`docs/model-manifest.json`](docs/model-manifest.json). Each removal has a job ID, also
+recorded as `request_id`, that joins its JSON report in `.local/reports/` to the hash-chained JSONL audit in
+`.local/audit/`. Audit records include the local-desktop tenant, model revision and quantization, serving settings,
+policy decisions, approvals, action outcomes,
+and model usage. Model calls record SHA-256 hashes of the request payload and response, token counts when the local
+server provides them, and latency. The audit does not store the full model prompt or response. Missing or invalid
+usage increments `unknown_calls`; token totals include only calls with valid usage. This desktop app has no remote
+tenant, source IP, or service credential; the tenant field is `local_desktop`.
+
+The local model allows at most six calls per job. Each call reserves 4,096 token slots from a 24,576-slot job cap;
+the response is capped at 32 tokens. The model process has a 600-second time budget (2,400 CPU thread-seconds with
+the pinned four-thread setting) and stops as soon as app identification ends, before approval or removal. The
+pipeline stops starting new actions after its 600-second deadline; a vendor uninstaller already running has its own
+600-second timeout. Reports include actual token totals where available, reserved token slots, and model active time
+multiplied by CPU threads as a local compute-cost proxy. The external API cost is USD 0 because inference is local.
+A new or worsened guard result after approval raises `UX-APPROVAL-TARGET-CHANGED` in the audit, report, and
+result screen. Its response steps are in the [incident runbook](docs/INCIDENT_RUNBOOK.md).
+
+Restores write their own correlated audit and report with the original job ID, approval, each attempted target, and
+each outcome. Audit initialization must succeed before removal or restoration can change the PC.
 
 ## Defense Plan
 
@@ -201,7 +224,7 @@ Full records, including failed runs and settings changed after seeing results, a
 | --- | --- |
 | `src/uninstallerx/` | The app: pipeline, gate, audit log, Windows host, in-memory host, model client, UI |
 | `src/uxeval/` | Evaluation only, not shipped: fixture generator, harness, scoring, baselines, naming benchmark |
-| `tests/` | 165 unit tests: pipeline and gate, attack reproductions (`test_redteam.py`), `winhost.py` logic with a fake registry, and static checks |
+| `tests/` | 189 unit tests: pipeline and gate, attack reproductions (`test_redteam.py`), `winhost.py` logic with a fake registry, and static checks |
 | `fixtures/` | Generated cases (`dev`, `val`; the sealed `test` split is not published yet), regression cases, naming benchmark, and the hashes in `MANIFEST.json` |
 | `results/` | Raw result rows and summaries for every reported number |
 | `scripts/` | Windows build and model setup, the Windows self-check, and the model pilot scripts |

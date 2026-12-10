@@ -155,7 +155,8 @@ class Package:
 
 @dataclass(frozen=True)
 class UninstallerResult:
-    exit_code: int
+    exit_code: int | None
+    state: Literal["completed", "timed_out", "cancelled", "monitor_failed"] = "completed"
 
 
 @dataclass(frozen=True)

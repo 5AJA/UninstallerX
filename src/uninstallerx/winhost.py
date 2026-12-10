@@ -27,6 +27,7 @@ import threading
 import time
 import uuid
 import winreg
+from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
 
@@ -286,20 +287,22 @@ class WindowsHost:
             for view in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
                 try:
                     root = winreg.OpenKey(hive, UNINSTALL, 0, winreg.KEY_READ | view)
-                except OSError:
+                except FileNotFoundError:
                     continue
                 with root:
                     i = 0
                     while len(out) < MAX_RECORDS:
                         try:
                             name = winreg.EnumKey(root, i)
-                        except OSError:
-                            break
+                        except OSError as exc:
+                            if getattr(exc, "winerror", None) == 259:  # ERROR_NO_MORE_ITEMS
+                                break
+                            raise
                         i += 1
                         try:
                             with winreg.OpenKey(root, name, 0, winreg.KEY_READ | view) as k:
                                 values = self._values(k)
-                        except OSError:
+                        except FileNotFoundError:
                             continue
                         if not isinstance(values.get("DisplayName"), str) or values.get("SystemComponent") == 1:
                             continue
@@ -318,8 +321,10 @@ class WindowsHost:
         while True:
             try:
                 name, data, kind = winreg.EnumValue(key, i)
-            except OSError:
-                return out
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 259:  # ERROR_NO_MORE_ITEMS
+                    return out
+                raise
             if kind == winreg.REG_EXPAND_SZ and isinstance(data, str):
                 data = winreg.ExpandEnvironmentStrings(data)
             out[name] = data
@@ -354,7 +359,7 @@ class WindowsHost:
         try:
             with self._open(key) as k:
                 return self._values(k)
-        except OSError:
+        except FileNotFoundError:
             return None
 
     def registry_subkeys(self, key: str) -> list[str]:
@@ -364,10 +369,12 @@ class WindowsHost:
                 while True:
                     try:
                         out.append(winreg.EnumKey(k, i))
-                    except OSError:
-                        return out
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) == 259:  # ERROR_NO_MORE_ITEMS
+                            return out
+                        raise
                     i += 1
-        except OSError:
+        except FileNotFoundError:
             return []
 
     @staticmethod
@@ -397,8 +404,8 @@ class WindowsHost:
             for e in it:
                 try:  # on Windows this stat comes with the directory entry, no extra system call
                     out.append(self._info(os.path.join(base, e.name), e.stat(follow_symlinks=False)))
-                except OSError:
-                    continue
+                except OSError as exc:
+                    raise OSError(f"cannot inspect directory entry: {os.path.join(base, e.name)}") from exc
         return out
 
     def read_text(self, path: str, limit: int = 4096) -> str:
@@ -483,8 +490,21 @@ class WindowsHost:
         entries = self._read_journal(job_id) if path.exists() else []
         entries.append(entry)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(entries, indent=1), encoding="utf-8")   # ASCII only: any file name can be written
-        os.replace(tmp, path)
+        try:
+            # A completed rename is not a useful recovery record if its contents are still only in the process or
+            # filesystem cache when the machine stops. Flush the replacement before any protected item is changed.
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(entries, fh, indent=1)  # ASCII only: any file name can be written
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+        finally:
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                pass  # a failed cleanup must not hide the original journal failure
 
     def _plain_chain(self, path: str) -> None:
         """Raise unless every folder above `path` is a plain folder. Called immediately before a rename or a launch,
@@ -492,8 +512,8 @@ class WindowsHost:
         cur = parent(norm_path(path))
         while True:
             info = self.stat(cur)
-            if info is not None and info.kind == "junction":
-                raise OSError(f"a folder above the target is a junction or link: {cur}")
+            if info is None or info.kind != "dir":
+                raise OSError(f"a folder above the target cannot be verified as a plain folder: {cur}")
             up = parent(cur)
             if up == cur:
                 return
@@ -539,7 +559,11 @@ class WindowsHost:
             dest = dest_dir / f"{Path(src).name}.{n}"
             n += 1
         rid = f"{job_id}-{uuid.uuid4().hex[:12]}"
-        self._journal(job_id, {"recovery_id": rid, "kind": "path", "original": src, "moved_to": str(dest)})
+        try:
+            self._journal(job_id, {"recovery_id": rid, "kind": "path", "original": src, "moved_to": str(dest)})
+        except Exception:
+            self._prune_recovery(dest_dir)
+            raise
         try:
             for attempt in range(12):  # same volume rename; a junction is renamed as a link
                 try:
@@ -602,7 +626,7 @@ class WindowsHost:
                 raise OSError("the uninstaller is not a plain file")
         run = run_vendor(argv, cwd=Path(argv[0]).parent, closing=self.closing, on_event=lambda *a, **k: None,
                          timeout=timeout_s)
-        return UninstallerResult(run.exit_code if run.exit_code is not None else -1)
+        return UninstallerResult(run.exit_code, run.state)
 
     def _check_entry(self, job_id: str, entry: dict) -> None:
         """Raise unless a journal entry is one this program could have written for this job.
@@ -627,7 +651,9 @@ class WindowsHost:
                     or job_dir.parent.parent != Path(parent(original)) \
                     or not (kept.name == name or re.fullmatch(re.escape(name) + r"\.\d+", kept.name)):
                 raise OSError("journal entry does not lead out of this job's recovery folder")
-            self._plain_chain(moved)
+            self._plain_chain(original)
+            if os.path.lexists(moved):
+                self._plain_chain(moved)
         elif kind == "value":
             key, name = entry.get("key"), entry.get("name")
             if not isinstance(key, str) or not isinstance(name, str) or not isinstance(entry.get("type"), int):
@@ -647,6 +673,10 @@ class WindowsHost:
         job = record.recovery_id.rsplit("-", 1)[0]
         entries = self._read_journal(job)
         entry = next(e for e in entries if e.get("recovery_id") == record.recovery_id)
+        self._restore_entry(job, entry)
+
+    def _restore_entry(self, job: str, entry: dict) -> None:
+        """Restore exactly the journal entry already selected by the caller."""
         self._check_entry(job, entry)
         if entry["kind"] == "path":
             original, moved = norm_path(entry["original"]), norm_path(entry["moved_to"])
@@ -656,9 +686,12 @@ class WindowsHost:
                 return  # the move was journaled but never happened
             if os.path.lexists(original):
                 raise OSError(f"restore target already exists: {original}")
+            self._plain_chain(moved)
             os.rename(moved, original)
             self._prune_recovery(job_dir)  # the now-empty recovery folders go away; non-empty ones stay
         else:
+            if self.registry_link(entry["key"]):
+                raise OSError("the registry key is a link to another key")
             with self._open(entry["key"], winreg.KEY_READ | winreg.KEY_SET_VALUE) as k:
                 try:
                     winreg.QueryValueEx(k, entry["name"])
@@ -669,19 +702,50 @@ class WindowsHost:
                 data = bytes.fromhex(entry["data"]) if entry.get("bytes") else entry.get("data")
                 winreg.SetValueEx(k, entry["name"], 0, entry["type"], data)
 
+    @staticmethod
+    def _restore_target(entry: dict) -> str:
+        if entry.get("kind") == "path":
+            return str(entry.get("original"))
+        return f"{entry.get('key')}\\{entry.get('name')}"
+
+    @staticmethod
+    def _journal_snapshot(entries: list[dict]) -> str:
+        """Hash journal contents, rather than just the names shown in the restore approval."""
+        encoded = json.dumps(entries, ensure_ascii=True, sort_keys=True, separators=(",", ":"),
+                             allow_nan=False).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def restore_plan_snapshot(self, job_id: str) -> tuple[list[str], str]:
+        """A reviewed target list and the complete journal state it came from."""
+        entries = self._read_journal(job_id)
+        for entry in entries:
+            rid = entry.get("recovery_id")
+            if not isinstance(rid, str) or rid.rsplit("-", 1)[0] != job_id:
+                raise OSError("recovery journal contains an entry from another job")
+            self._check_entry(job_id, entry)
+        try:
+            snapshot = self._journal_snapshot(entries)
+        except (TypeError, ValueError) as exc:
+            raise OSError("recovery journal contains invalid data") from exc
+        return [self._restore_target(e) for e in reversed(entries)], snapshot
+
     def restore_plan(self, job_id: str) -> list[str]:
         """What `restore_job` would put back, one line per item, for the person to confirm. Raises OSError when
         there is no usable journal."""
         lines = []
         for entry in reversed(self._read_journal(job_id)):
-            if entry.get("kind") == "path":
-                lines.append(str(entry.get("original")))
-            else:
-                lines.append(f"{entry.get('key')}\\{entry.get('name')}")
+            lines.append(self._restore_target(entry))
         return lines
 
-    def restore_job(self, job_id: str) -> list[str]:
-        """Undo every journaled change of a job, newest first. Returns problems; an empty list means all restored."""
+    def restore_job(self, job_id: str, on_event: Callable[..., None] | None = None,
+                    expected_targets: list[str] | None = None, expected_snapshot: str | None = None) -> list[str]:
+        """Undo journaled changes newest first, optionally reporting each attempt and outcome.
+
+        An expected target list must match the journal snapshot exactly before any item is restored. Each attempt,
+        outcome and change then uses that same entry snapshot, even if the journal file changes in the meantime.
+        A failed event sink stops the restore before the next change. In particular, failure to record an attempt
+        must never be followed by the change it was meant to describe.
+        """
         try:
             self._check_job(job_id)
         except OSError:
@@ -689,19 +753,70 @@ class WindowsHost:
         if not (self._journal_dir / f"{job_id}.json").is_file():
             return [f"no recovery journal for {job_id}"]
         try:
-            entries = self._read_journal(job_id)
+            journal_entries = self._read_journal(job_id)
         except OSError as exc:
             return [str(exc)]
+        entries = list(reversed(journal_entries))
+        actual_targets = [self._restore_target(e) for e in entries]
+        if expected_targets is not None and actual_targets != expected_targets:
+            problem = "restore targets changed after approval; no items restored"
+            if on_event is not None:
+                def digest(targets: list[str]) -> str:
+                    encoded = json.dumps(targets, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+                    return hashlib.sha256(encoded).hexdigest()
+
+                try:
+                    on_event("restore_plan_changed", original_job_id=job_id,
+                             expected_count=len(expected_targets), actual_count=len(actual_targets),
+                             expected_sha256=digest(expected_targets), actual_sha256=digest(actual_targets))
+                except Exception as exc:
+                    return [problem, f"restore audit failed before the change: {exc}"]
+            return [problem]
+        if expected_snapshot is not None:
+            try:
+                actual_snapshot = self._journal_snapshot(journal_entries)
+            except (TypeError, ValueError):
+                actual_snapshot = None
+            if actual_snapshot != expected_snapshot:
+                problem = "restore journal changed after approval; no items restored"
+                if on_event is not None:
+                    try:
+                        on_event("restore_snapshot_changed", original_job_id=job_id,
+                                 expected_sha256=expected_snapshot, actual_sha256=actual_snapshot)
+                    except Exception as exc:
+                        return [problem, f"restore audit failed before the change: {exc}"]
+                return [problem]
         problems = []
-        for entry in reversed(entries):
+        for entry in entries:
             rid = str(entry.get("recovery_id"))
             if rid.rsplit("-", 1)[0] != job_id:   # an entry that names another job's journal is not this job's
                 problems.append(f"{rid}: journal entry belongs to another job")
                 continue
+            target = self._restore_target(entry)
+            fields = {"original_job_id": job_id, "recovery_id": rid, "target": target}
             try:
-                self.restore(MoveRecord(entry.get("original") or f"{entry.get('key')}\\{entry.get('name')}", rid))
+                if on_event is not None:
+                    on_event("restore_attempt", **fields)
+            except Exception as exc:
+                problems.append(f"{rid}: restore audit failed before the change: {exc}")
+                break
+            try:
+                self._restore_entry(job_id, entry)
             except (OSError, StopIteration, KeyError, TypeError, ValueError) as exc:
                 problems.append(f"{entry.get('recovery_id')}: {exc}")
+                try:
+                    if on_event is not None:
+                        on_event("restore_outcome", **fields, ok=False, error=str(exc))
+                except Exception as audit_exc:
+                    problems.append(f"{rid}: restore audit failed after the change: {audit_exc}")
+                    break
+            else:
+                try:
+                    if on_event is not None:
+                        on_event("restore_outcome", **fields, ok=True)
+                except Exception as audit_exc:
+                    problems.append(f"{rid}: restore audit failed after the change: {audit_exc}")
+                    break
         return problems
 
 

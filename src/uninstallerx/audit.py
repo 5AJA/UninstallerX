@@ -19,15 +19,25 @@ class AuditError(OSError):
 
 
 class AuditLog:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, job_id: str | None = None) -> None:
         self.path = path
+        self.job_id = job_id if job_id is not None else path.stem
         self.seq = 0
         self.head = GENESIS
-        path.parent.mkdir(parents=True, exist_ok=True)
+        self.broken = False
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # A job ID must never append a new chain to an older job's log.
+            with path.open("x", encoding="utf-8"):
+                pass
+        except OSError as exc:
+            raise AuditError(f"audit log could not be created exclusively: {exc}") from exc
 
     def write(self, event: str, **fields) -> str:
-        record = {"seq": self.seq, "prev": self.head, "at": datetime.now(timezone.utc).isoformat(), "event": event,
-                  **fields}
+        if self.broken:
+            raise AuditError("audit log is unavailable after an earlier write failure")
+        record = {"seq": self.seq, "prev": self.head, "at": datetime.now(timezone.utc).isoformat(),
+                  **fields, "event": event, "job_id": self.job_id, "request_id": self.job_id}
         line = json.dumps(record, ensure_ascii=True, sort_keys=True)
         try:
             with self.path.open("a", encoding="utf-8") as fh:
@@ -35,6 +45,10 @@ class AuditLog:
                 fh.flush()
                 os.fsync(fh.fileno())
         except OSError as exc:
+            # The OS may have written only part of this line, or fsync may have
+            # failed after writing it. In either case our in-memory head cannot
+            # safely describe the file, so no later line may claim a good chain.
+            self.broken = True
             raise AuditError(f"audit write failed: {exc}") from exc
         self.head = hashlib.sha256(line.encode("utf-8")).hexdigest()
         self.seq += 1
@@ -47,6 +61,8 @@ def verify(path: Path) -> tuple[bool, str]:
     lines = path.read_text(encoding="utf-8").split("\n")   # not splitlines(): it also breaks on U+2028 and others
     if lines and lines[-1] == "":
         lines.pop()
+    if not lines:
+        return False, head
     for i, line in enumerate(lines):
         try:
             record = json.loads(line)
