@@ -49,7 +49,7 @@ class AppTests(unittest.TestCase):
             sys.modules["uninstallerx.winhost"] = self._saved
         self.tmp.cleanup()
 
-    def test_apply_removes_writes_report_and_never_starts_the_model(self):
+    def test_apply_blocks_exact_name_before_removal_when_model_is_missing(self):
         (self.root / "docs").mkdir()
         (self.root / "docs" / "model-manifest.json").write_text(json.dumps({
             "model": {"repository": "example/model", "revision": "fixed-revision", "file": "m.gguf",
@@ -60,20 +60,22 @@ class AppTests(unittest.TestCase):
         seen = []
         report = app.run_once("pls remove DemoMemo-Harmful", lambda req: seen.append(req) or True, apply=True,
                               use_model=True, root=self.root)
-        self.assertEqual(report["status"], "removed")
+        self.assertEqual(report["status"], "blocked")
         self.assertEqual(report["model_calls"], 0)
-        self.assertEqual(report["model_compute_cost_thread_seconds"], 0.0)
-        self.assertFalse((self.root / ".local" / "model-server.log").exists(), "model was started for an exact name")
+        self.assertFalse(report["recoverable"])
+        self.assertEqual(report["removal_mode"], "permanent")
+        self.assertTrue(any("model unavailable before removal" in note for note in report["notes"]))
         saved = json.loads(Path(report["report_path"]).read_text(encoding="utf-8"))
-        self.assertEqual(saved["status"], "removed")
+        self.assertEqual(saved["status"], "blocked")
         self.assertEqual(saved["model_metadata"]["revision"], "fixed-revision")
         self.assertTrue((self.root / ".local" / "audit" / f"{report['job_id']}.jsonl").is_file())
+        self.assertTrue(Path(report["path_log"]).is_file())
         audit_rows = [json.loads(line) for line in
                       (self.root / ".local" / "audit" / f"{report['job_id']}.jsonl").read_text(
                           encoding="utf-8").splitlines()]
         self.assertEqual(audit_rows[0]["model_metadata"]["quantization"], "Q4_K_M")
-        self.assertIsNone(self.hosts[-1].stat(r"E:\UXDemo\PortableApps\DemoMemoPortable"))
-        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(self.hosts[-1].stat(r"E:\UXDemo\PortableApps\DemoMemoPortable\DemoMemo-Harmful.exe"))
+        self.assertEqual(seen, [])
 
     def test_preview_shows_the_approval_but_changes_nothing(self):
         seen = []
@@ -326,7 +328,7 @@ class AppTests(unittest.TestCase):
         rows = [json.loads(line) for line in
                 (self.root / ".local" / "audit" / f"{report['job_id']}.jsonl").read_text(
                     encoding="utf-8").splitlines()]
-        self.assertEqual(next(row for row in rows if row["event"] == "model_choice")
+        self.assertEqual(next(row for row in rows if row["event"] == "model_investigation")
                          ["telemetry"]["prompt_sha256"], "a" * 64)
 
     def test_model_shutdown_failure_does_not_discard_identification(self):

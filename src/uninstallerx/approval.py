@@ -35,3 +35,33 @@ class ApprovalRequest:
 
 
 Approver = Callable[[ApprovalRequest], bool]
+
+
+@dataclass(frozen=True)
+class ReviewItem:
+    id: str
+    target: str
+    kind: str
+    evidence: str
+    children_count: int = 0
+    allowed: bool = True
+    default_checked: bool = True
+    warning: str | None = None
+
+
+@dataclass(frozen=True)
+class ReviewRequest:
+    title: str
+    items: tuple[ReviewItem, ...]
+    irreversible: bool = True
+
+
+@dataclass(frozen=True)
+class ClarificationRequest:
+    question: str
+    candidate_ids: tuple[str, ...]
+    evidence: str = ""
+
+
+Reviewer = Callable[[ReviewRequest], set[str]]
+Clarifier = Callable[[ClarificationRequest], str | None]

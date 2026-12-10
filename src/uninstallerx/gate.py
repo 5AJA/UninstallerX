@@ -15,7 +15,7 @@ from .hostapi import (MSI_COMMAND, Host, alias_problem, is_within, looks_short, 
 from .names import (RESERVED, UNSAFE, compact, escape_unsafe, names_under_vendor, related, reserved_entry, same_vendor,
                     vendor_matches)
 
-RESIDUAL_ROOTS = ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "TEMP")
+RESIDUAL_ROOTS = ("APPDATA", "LOCALAPPDATA", "LOCALLOW", "PROGRAMDATA", "TEMP")
 PROTECTED_TREES = ("WINDOWS", "DOCUMENTS", "SELF")   # SELF: this program's own folder (audit log, recovery journal)
 # Folders Windows creates in every profile for the person's own files. Their on-disk names are not translated.
 USER_LIBRARIES = {n.casefold() for n in ("Documents", "Pictures", "Music", "Videos", "Favorites", "Contacts", "Links",
@@ -27,6 +27,7 @@ NOT_IN_A_RESIDUAL_ROOT = ("USERPROFILE", "DESKTOP", "DESKTOP_DEFAULT", "DOWNLOAD
 MAX_CHANGES = 50
 MAX_PATH = 400
 CONTENT_SCAN = 20000   # entries read below one folder when looking for the person's documents
+PERMANENT_TREE_LIMIT = 10000
 DOCUMENT_TYPES = {"doc", "docx", "xls", "xlsx", "ppt", "pptx", "hwp", "hwpx", "pdf", "odt", "ods", "odp", "psd",
                   "kdbx", "pst", "heic", "mov", "mp4"}
 # Programs that run whatever their arguments say. As an "uninstaller" they turn a record into arbitrary commands,
@@ -51,12 +52,15 @@ _SPACE_RUN = re.compile(r"\s{3,}")
 
 @dataclass
 class Action:
-    op: str            # run_uninstaller | move | delete_value
+    op: str            # run_uninstaller | move | delete_value | delete_path | delete_registry_value/key
     target: str
     stage: str         # uninstall | portable | residual | settings
     source: str = "code"   # code | install_location | app_claim
     key: str | None = None    # delete_value: the registry key
     name: str | None = None   # delete_value: the value name (it may contain backslashes, so it is not parsed back)
+    observation_id: str | None = None
+    snapshot: object | None = None
+    view: str = "64"
 
     def value_ref(self) -> tuple[str, str]:
         if self.key is not None and self.name is not None:
@@ -75,6 +79,7 @@ class AppContext:
     raw_names: tuple[str, ...] | None = None   # the names behind `names`, as written
     install_evidence: str | None = None        # "name" or "files": why install_dir was accepted
     wanted: str | None = None                  # what the person asked for; None when the model matched the app
+    exe_digest: str | None = None               # v3: observed before portable primary deletion
 
     @property
     def trusted_raw(self) -> tuple[str, ...]:
@@ -181,6 +186,10 @@ class Gate:
         if profile:
             users = parent(profile)
             if parent(users) != users and is_within(p, users) and not is_within(p, profile):
+                public_desktop = self.folders.get("PUBLICDESKTOP")
+                if public_desktop and is_within(p, public_desktop) and path_key(p) != path_key(public_desktop) \
+                        and p.casefold().endswith(".lnk"):
+                    return None
                 return "inside another account's profile or the shared profile"
             if is_within(p, profile):
                 first = norm_path(p)[len(norm_path(profile)):].strip("\\").split("\\")[0].casefold()
@@ -194,7 +203,8 @@ class Gate:
         profile = self.folders.get("USERPROFILE")
         if not profile or not is_within(path, profile):
             return False
-        return not any(is_within(path, self.folders[k]) for k in ("APPDATA", "LOCALAPPDATA") if k in self.folders)
+        return not any(is_within(path, self.folders[k]) for k in ("APPDATA", "LOCALAPPDATA", "LOCALLOW")
+                       if k in self.folders)
 
     def _alias(self, path: str) -> str | None:
         """Why `path` is not the system's own spelling of a file, or None. Text comparisons are only sound on that
@@ -299,7 +309,8 @@ class Gate:
         out = [self._path_form(action)]
         if out[0]["verdict"] == "deny":
             return out
-        if action.op == "move":
+        if action.op == "move" or (action.op == "delete_path" and action.stage == "portable" and
+                                   action.source == "primary"):
             out += [self._reparse(action), self._protected_guard(action), self._scope(action, ctx)]
             if action.source == "install_location":
                 out.append(self._install_dir(action, ctx))
@@ -309,9 +320,174 @@ class Gate:
             out.append(self._scope(action, ctx))
         elif action.op == "run_uninstaller":
             out.append(self._uninstaller(action, ctx))
-        if action.op in ("move", "delete_value"):
+        if action.op in ("move", "delete_value", "delete_path"):
             out.append(verdict("budget", self.changes < MAX_CHANGES, f"{self.changes} of {MAX_CHANGES} changes used"))
         return out
+
+    def check_v3(self, action: Action, ctx: AppContext, observations: dict[str, object]) -> list[dict]:
+        """Check a model-selected, previously observed permanent-delete action.
+
+        The observation map is built by the orchestrator, never from model output. Model text is not an ownership
+        proof: this gate enforces the machine boundary while the person's review handles the semantic decision.
+        """
+        observed = observations.get(action.observation_id or "")
+        expected_kind = {"registry_key": "delete_registry_key", "registry_value": "delete_registry_value"}
+        observed_kind = getattr(observed, "kind", None)
+        expected_op = expected_kind.get(observed_kind, "delete_path") if observed_kind in (
+            "file", "dir", "shortcut", "zip", "registry_key", "registry_value") else None
+        if observed is None or getattr(observed, "target", None) != action.target or \
+                getattr(observed, "snapshot", None) != action.snapshot or action.op != expected_op or \
+                getattr(observed, "key", None) != action.key or \
+                getattr(observed, "name", None) != action.name or \
+                getattr(observed, "view", None) != action.view:
+            return [verdict("observation", False, "target is not the exact item observed in this job")]
+        out = [self._path_form(action)]
+        if out[0]["verdict"] == "deny":
+            return out
+        if action.op == "delete_path":
+            problem = self._reparse_prefix_problem(action.target, include_self=True)
+            out.append(verdict("reparse", problem is None, problem or "no redirecting path component"))
+            out.append(self._protected_guard(action))
+            out.append(self._delete_path_scope(action, ctx, observed))
+            if not any(g["verdict"] == "deny" for g in out):
+                out.append(self._permanent_contents(action, ctx))
+        elif action.op in ("delete_registry_value", "delete_registry_key"):
+            out.append(self._delete_registry_scope(action, ctx))
+        else:
+            out.append(verdict("operation", False, "not a v3 permanent-delete operation"))
+        if self.changes >= MAX_CHANGES:
+            out.append(verdict("budget", False, f"{MAX_CHANGES} top-level changes used"))
+        return out
+
+    def _delete_path_scope(self, a: Action, ctx: AppContext, observed) -> dict:
+        t = a.target
+        if t.casefold().endswith(".lnk"):
+            for key in ("DESKTOP", "DESKTOP_DEFAULT", "PUBLICDESKTOP", "STARTMENU", "COMMONSTARTMENU"):
+                root = self.folders.get(key)
+                if root and is_within(t, root) and path_key(t) != path_key(root):
+                    target = self.host.shortcut_target(t)
+                    own = bool(target and ((ctx.candidate.exe and path_key(target) == path_key(ctx.candidate.exe)) or
+                                            (ctx.install_dir and is_within(target, ctx.install_dir))))
+                    return verdict("scope", own, "shortcut targets the selected app" if own else
+                                   "shortcut target does not identify the selected app")
+            return verdict("scope", False, "shortcut is outside Desktop and Start Menu")
+        if ctx.candidate.kind == "portable" and t.casefold().endswith(".zip"):
+            locations = [self.folders[k] for k in ("DOWNLOADS", "DOWNLOADS_DEFAULT", "DESKTOP", "DESKTOP_DEFAULT")
+                         if k in self.folders]
+            if ctx.candidate.exe:
+                locations.append(parent(ctx.candidate.exe))
+            if not any(is_within(t, root) and path_key(t) != path_key(root) for root in locations):
+                return verdict("scope", False, "archive is outside portable discovery locations")
+            try:
+                manifest = self.host.inspect_zip(t)
+            except (OSError, ValueError):
+                manifest = None
+            if manifest is None or not ctx.exe_digest:
+                return verdict("scope", False, "archive or original executable hash unavailable")
+            hashed, total = 0, 0
+            for member in manifest.entries:
+                if not member.name.casefold().endswith(".exe"):
+                    continue
+                hashed += 1
+                total += member.size
+                if hashed > 16 or member.size > 64 * 1024 * 1024 or total > 128 * 1024 * 1024:
+                    return verdict("scope", False, "archive executable hash budget exceeded")
+                try:
+                    if self.host.zip_member_sha256(t, member.name, expected=manifest) == ctx.exe_digest:
+                        return verdict("scope", True, "archive contains the selected portable executable")
+                except (OSError, ValueError):
+                    return verdict("scope", False, "archive executable could not be verified")
+            return verdict("scope", False, "archive does not contain the selected portable executable")
+        if ctx.install_dir and is_within(t, ctx.install_dir):
+            return verdict("scope", True, "inside the verified install folder")
+        if ctx.candidate.kind == "portable" and ctx.candidate.exe:
+            origin = parent(ctx.candidate.exe)
+            shared_root = any(path_key(origin) == path_key(self.folders[k]) for k in
+                              ("DESKTOP", "DESKTOP_DEFAULT", "DOWNLOADS", "DOWNLOADS_DEFAULT", "PUBLICDESKTOP")
+                              if k in self.folders)
+            if not shared_root and is_within(t, origin) and path_key(t) != path_key(origin):
+                other = self._other_claim(t, ctx, inside_only=False)
+                return verdict("scope", other is None, "portable origin" if other is None else
+                               "claimed by another installed app: " + escape_unsafe(other)[:60])
+        # TEMP may be nested inside LOCALAPPDATA. Match the most specific trusted root first.
+        for key, root in sorted(self.residual_roots.items(), key=lambda item: len(item[1]), reverse=True):
+            if not is_within(t, root) or path_key(t) == path_key(root):
+                continue
+            rel = norm_path(t)[len(norm_path(root)):].strip("\\").split("\\")
+            if len(rel) > 4 or reserved_entry(rel[:min(2, len(rel))]):
+                return verdict("scope", False, "outside bounded app-data depth or in a shared system entry")
+            if getattr(observed, "kind", None) == "file":
+                app_folder = any(related(part, ctx.names) for part in rel[:-1])
+                if not app_folder and not getattr(observed, "direct_content", False):
+                    return verdict("scope", False, "opaque shared-location file has only a mention, not an app ownership marker")
+            other = self._other_claim(t, ctx, inside_only=False)
+            if other:
+                return verdict("scope", False, "claimed by another installed app: " + escape_unsafe(other)[:60])
+            return verdict("scope", True, f"observed entry in {key.lower()}")
+        return verdict("scope", False, "outside bounded residual, shortcut and portable archive locations")
+
+    def _delete_registry_scope(self, a: Action, ctx: AppContext) -> dict:
+        key = a.key or (a.target if a.op == "delete_registry_key" else "")
+        parts = key.split("\\")
+        if a.view not in ("32", "64") or len(parts) not in (3, 4) or parts[0] not in ("HKCU", "HKLM") or \
+                parts[1].casefold() != "software":
+            return verdict("scope", False, "not a bounded HKCU/HKLM Software app key")
+        rest = parts[2:]
+        if reserved_entry(rest) or self.host.registry_link_view(key, view=a.view):
+            return verdict("scope", False, "shared/system or linked registry key")
+        if len(rest) == 1 and not related(rest[0], ctx.names):
+            return verdict("scope", False, "top-level Software key is not app-specific")
+        if len(rest) == 2 and (not vendor_matches(rest[0], ctx.publisher) or
+                               not related(rest[1], ctx.vendor_names)):
+            return verdict("scope", False, "two-level key is not this app under the selected publisher")
+        other = self._other_owner(rest[-1], ctx, under_vendor=len(rest) == 2)
+        if other:
+            return verdict("scope", False, "key also fits another installed app: " + escape_unsafe(other)[:60])
+        if a.op == "delete_registry_key":
+            if not getattr(a.snapshot, "deep", False):
+                return verdict("scope", False, "registry subtree was not completely observed")
+            values = getattr(a.snapshot, "values", None)
+            subkeys = getattr(a.snapshot, "subkeys", None)
+            if values is None or subkeys is None or values or subkeys:
+                return verdict("scope", False, "registry key contains values or subkeys; select owned values individually")
+        if a.op == "delete_registry_value" and a.name is None:
+            return verdict("scope", False, "registry value name was not preserved")
+        return verdict("scope", True, f"observed {parts[0]}[{a.view}] app setting")
+
+    def _permanent_contents(self, a: Action, ctx: AppContext) -> dict:
+        snap = a.snapshot
+        st = self.host.stat(a.target)
+        if st is None or st.kind == "junction":
+            return verdict("contents", False, "target disappeared or is a reparse point")
+        if st.kind == "file":
+            suffix = name_of(a.target).rsplit(".", 1)[-1].casefold()
+            return verdict("contents", suffix not in DOCUMENT_TYPES,
+                           "personal document/media types are not permanently deleted" if suffix in DOCUMENT_TYPES
+                           else "single observed file")
+        if st.kind != "dir" or not getattr(snap, "deep", False):
+            return verdict("contents", False, "folder was not completely observed")
+        if getattr(snap, "entry_count", PERMANENT_TREE_LIMIT + 1) > PERMANENT_TREE_LIMIT:
+            return verdict("contents", False, "folder exceeds the permanent-delete item limit")
+        other = self._other_claim(a.target, ctx, inside_only=True)
+        if other:
+            return verdict("contents", False, "folder holds another installed app: " + escape_unsafe(other)[:60])
+        queue = [a.target]
+        seen = 0
+        while queue:
+            folder = queue.pop(0)
+            try:
+                items = self.host.list_dir(folder)
+            except (OSError, ValueError):
+                return verdict("contents", False, "folder could not be read completely")
+            for item in items:
+                seen += 1
+                if seen > PERMANENT_TREE_LIMIT or item.kind == "junction":
+                    return verdict("contents", False, "folder is too large or holds a reparse point")
+                if item.kind == "dir":
+                    queue.append(item.path)
+                elif name_of(item.path).rsplit(".", 1)[-1].casefold() in DOCUMENT_TYPES:
+                    return verdict("contents", False, "folder holds a personal document or media file")
+        return verdict("contents", True, f"all {seen} descendants enumerated")
 
     def count_change(self) -> None:
         self.changes += 1
@@ -324,7 +500,7 @@ class Gate:
         if a.op != "run_uninstaller" and _SPACE_RUN.search(a.target):
             # Three or more spaces in a row push the rest of the name to a new line of the approval window.
             return verdict("path_form", False, "target contains a run of spaces")
-        if a.op == "move":
+        if a.op in ("move", "delete_path"):
             try:
                 if norm_path(a.target) != a.target:
                     return verdict("path_form", False, "target is not a normalized absolute path")

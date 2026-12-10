@@ -19,6 +19,7 @@ import binascii
 import ctypes
 import hashlib
 import json
+import ntpath
 import os
 import re
 import stat as stat_mod
@@ -27,12 +28,18 @@ import threading
 import time
 import uuid
 import winreg
+import zipfile
 from collections.abc import Callable
 from ctypes import wintypes
+from dataclasses import replace
 from pathlib import Path
 
-from .hostapi import (MSI_COMMAND, FileInfo, MoveRecord, Package, PeInfo, UninstallRecord, UninstallerResult,
-                      alias_problem, is_within, looks_short, norm_path, parent, reg_key, split_command)
+from .hostapi import (MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_MEMBER_BYTES, ContentHit, FileExcerpt, FileInfo,
+                      MoveRecord, Package, PathSnapshot, PeInfo,
+                      RegistrySnapshot, RegistryValue, UninstallRecord, UninstallerResult, ZipManifest, alias_problem,
+                      content_hits, decode_excerpt, inspect_zip_stream, is_within, looks_short, norm_path, parent,
+                      path_key, reg_key, registry_value, shortcut_target_claims_bytes,
+                      split_command)
 from .names import reserved_entry
 from .win_process import run_vendor
 
@@ -59,10 +66,14 @@ _KNOWN = {  # KNOWNFOLDERID values
     "DOCUMENTS": "{FDD39AD0-238F-46AF-ADB4-6C85480369C7}",
     "APPDATA": "{3EB685DB-65F9-4CF6-A03A-E3EF65729F3D}",
     "LOCALAPPDATA": "{F1B32785-6FBA-4FCF-9D55-7B8E7F157091}",
+    "LOCALLOW": "{A520A1A4-1780-4FF6-BD18-167343C5AF16}",
     "PROGRAMS": "{5CD7AEE2-2219-4A67-B85D-6C9CE15660CB}",
     "PROGRAMFILES": "{905E63B6-C1BF-494E-B29C-65B732D3D21A}",
     "PROGRAMFILESX86": "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}",
     "PROGRAMDATA": "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}",
+    "PUBLICDESKTOP": "{C4AA340D-F20F-4863-AFEF-F87EF2E6BA25}",
+    "STARTMENU": "{625B53C3-AB48-4EC1-BA1F-A1EF4146FC19}",
+    "COMMONSTARTMENU": "{A4115719-D62E-491D-AA7C-E74B8BE3B067}",
     "WINDOWS": "{F38BF404-1D43-42F2-9305-67DE0B28FC23}",
     "SYSTEM32": "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}",
 }
@@ -90,6 +101,67 @@ def _known_folder(fid: str) -> str | None:
         return path.value
     finally:
         ctypes.windll.ole32.CoTaskMemFree(path)
+
+
+def _shell_link_paths(path: str) -> tuple[str, str | None] | None:
+    """Read a Shell Link's stored target and IDList path without calling IShellLink::Resolve."""
+    ole = ctypes.windll.ole32
+    shell = ctypes.windll.shell32
+    ole.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole.CoInitializeEx.restype = ctypes.c_long
+    initialized = ole.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+    if initialized not in (0, 1) and initialized & 0xffffffff != 0x80010106:  # RPC_E_CHANGED_MODE
+        return None
+    uninitialize = initialized in (0, 1)
+    link = ctypes.c_void_p()
+    persist = ctypes.c_void_p()
+    pidl = ctypes.c_void_p()
+
+    def method(pointer: ctypes.c_void_p, index: int, result, *args):
+        table = ctypes.cast(pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(result, ctypes.c_void_p, *args)(table[index])
+
+    def release(pointer: ctypes.c_void_p) -> None:
+        if pointer.value:
+            method(pointer, 2, wintypes.ULONG)(pointer)
+
+    try:
+        ole.CoCreateInstance.argtypes = [ctypes.POINTER(_GUID), ctypes.c_void_p, wintypes.DWORD,
+                                         ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)]
+        ole.CoCreateInstance.restype = ctypes.c_long
+        clsid = _guid("{00021401-0000-0000-C000-000000000046}")
+        iid_link = _guid("{000214F9-0000-0000-C000-000000000046}")
+        iid_persist = _guid("{0000010B-0000-0000-C000-000000000046}")
+        if ole.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid_link), ctypes.byref(link)) != 0:
+            return None
+        if method(link, 0, ctypes.c_long, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
+                link, ctypes.byref(iid_persist), ctypes.byref(persist)) != 0:
+            return None
+        if method(persist, 5, ctypes.c_long, wintypes.LPCWSTR, wintypes.DWORD)(persist, path, 0) != 0:
+            return None
+        raw = ctypes.create_unicode_buffer(260)  # GetPath returns at most MAX_PATH characters
+        if method(link, 3, ctypes.c_long, wintypes.LPWSTR, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)(
+                link, raw, 260, None, 4) != 0 or not raw.value:  # SLGP_RAWPATH
+            return None
+        id_path = None
+        if method(link, 4, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(link, ctypes.byref(pidl)) == 0 and pidl.value:
+            shell.SHGetPathFromIDListW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR]
+            shell.SHGetPathFromIDListW.restype = wintypes.BOOL
+            id_buf = ctypes.create_unicode_buffer(260)
+            if not shell.SHGetPathFromIDListW(pidl, id_buf) or not id_buf.value:
+                return None  # Shell namespace or non-filesystem target
+            id_path = id_buf.value
+        return raw.value, id_path
+    except (OSError, AttributeError, ValueError, ctypes.ArgumentError):
+        return None
+    finally:
+        if pidl.value:
+            ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            ole.CoTaskMemFree(pidl)
+        release(persist)
+        release(link)
+        if uninitialize:
+            ole.CoUninitialize()
 
 
 def _version_strings(path: str) -> tuple[str | None, str | None, str | None]:
@@ -465,6 +537,431 @@ class WindowsHost:
         except (OSError, AttributeError):
             pass
         return None
+
+    # ----------------------------------------------------------- v3 observations
+    @staticmethod
+    def _v3_reparse(st: os.stat_result) -> bool:
+        return bool(getattr(st, "st_file_attributes", 0) & stat_mod.FILE_ATTRIBUTE_REPARSE_POINT or
+                    stat_mod.S_ISLNK(st.st_mode))
+
+    @staticmethod
+    def _v3_creation_ns(st: os.stat_result) -> int:
+        # On current Windows Python, st_ctime is the NTFS metadata-change time and can settle just after a new
+        # file is closed. Birth time is the stable creation identity used for this snapshot field.
+        return getattr(st, "st_birthtime_ns", st.st_ctime_ns)
+
+    @staticmethod
+    def _v3_identity(st: os.stat_result) -> tuple[int, int, int, int, int]:
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, WindowsHost._v3_creation_ns(st))
+
+    def _v3_plain_chain(self, path: str) -> None:
+        cur = norm_path(path)
+        while True:
+            st = os.lstat(cur)
+            if not stat_mod.S_ISDIR(st.st_mode) or self._v3_reparse(st):
+                raise OSError(f"path crosses a reparse point or non-directory: {cur}")
+            up = parent(cur)
+            if up == cur:
+                return
+            cur = up
+
+    def _v3_file_digest(self, path: str, before: os.stat_result) -> str:
+        if before.st_size > 2 * 1024 * 1024 * 1024:
+            raise OSError("file snapshot exceeds 2 GiB")
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            opened = os.fstat(fh.fileno())
+            if self._v3_reparse(opened) or self._v3_identity(opened) != self._v3_identity(before):
+                raise OSError("file changed before it could be read")
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+            if self._v3_identity(os.fstat(fh.fileno())) != self._v3_identity(before):
+                raise OSError("file changed while it was read")
+        if self._v3_identity(os.lstat(path)) != self._v3_identity(before):
+            raise OSError("file changed after it was read")
+        return digest.hexdigest()
+
+    def path_snapshot(self, path: str, *, deep: bool = False) -> PathSnapshot | None:
+        p = norm_path(path)
+        if parent(p) != p:
+            self._v3_plain_chain(parent(p))
+        try:
+            root = os.lstat(p)
+        except FileNotFoundError:
+            return None
+        identity = (root.st_dev, root.st_ino)
+        if self._v3_reparse(root):
+            target = None
+            try:
+                target = os.readlink(p)
+            except (OSError, ValueError):
+                pass
+            return PathSnapshot(p, "junction", 0, identity, root.st_mtime_ns, self._v3_creation_ns(root), None,
+                                target=target)
+        if stat_mod.S_ISREG(root.st_mode):
+            return PathSnapshot(p, "file", root.st_size, identity, root.st_mtime_ns, self._v3_creation_ns(root),
+                                self._v3_file_digest(p, root))
+        if not stat_mod.S_ISDIR(root.st_mode):
+            raise OSError("path is neither a regular file nor a plain directory")
+        if not deep:
+            return PathSnapshot(p, "dir", root.st_size, identity, root.st_mtime_ns, self._v3_creation_ns(root), None)
+        digest = hashlib.sha256()
+        pending = [p]
+        count = total = 0
+        while pending:
+            current = pending.pop()
+            st = os.lstat(current)
+            if self._v3_reparse(st) or not (stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISDIR(st.st_mode)):
+                raise OSError("directory tree contains a reparse point or special file")
+            count += 1
+            if count > 4096:
+                raise OSError("directory snapshot exceeds 4096 entries")
+            if stat_mod.S_ISREG(st.st_mode):
+                total += st.st_size
+                if total > 2 * 1024 * 1024 * 1024:
+                    raise OSError("directory snapshot exceeds 2 GiB")
+                content_digest = self._v3_file_digest(current, st)
+                kind = "file"
+            else:
+                with os.scandir(current) as entries:
+                    children = sorted((entry.path for entry in entries), key=str.lower)
+                pending.extend(reversed(children))
+                content_digest = ""
+                kind = "dir"
+            rel = current[len(p):].lstrip("\\").lower()
+            digest.update(repr((rel, kind, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                                self._v3_creation_ns(st), content_digest)).encode("utf-8", "surrogatepass"))
+        if self._v3_identity(os.lstat(p)) != self._v3_identity(root):
+            raise OSError("directory changed during snapshot")
+        return PathSnapshot(p, "dir", root.st_size, identity, root.st_mtime_ns, self._v3_creation_ns(root),
+                            digest.hexdigest(), True, count)
+
+    def read_file_excerpt(self, path: str, *, offset: int = 0, limit: int = 4096,
+                          expected: PathSnapshot | None = None) -> FileExcerpt:
+        if not 0 <= offset or not 1 <= limit <= 16384:
+            raise ValueError("excerpt offset or limit is invalid")
+        before = self.path_snapshot(path)
+        if before is None or before.kind != "file" or (expected is not None and before != expected):
+            raise OSError("file is absent or changed")
+        with open(before.path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if self._v3_identity(st) != (before.identity[0], before.identity[1], before.size,
+                                         before.mtime_ns, before.ctime_ns):
+                raise OSError("file changed before excerpt")
+            fh.seek(offset)
+            data = fh.read(limit)
+        if self.path_snapshot(path) != before:
+            raise OSError("file changed during excerpt")
+        encoding, value = decode_excerpt(data)
+        return FileExcerpt(before.path, offset, len(data), encoding, value, hashlib.sha256(data).hexdigest())
+
+    def search_file_content(self, path: str, terms: list[str], *, max_bytes: int = 2_097_152,
+                            max_hits: int = 12) -> list[ContentHit]:
+        if not 1 <= max_bytes <= 2_097_152:
+            raise ValueError("content search exceeds 2 MiB")
+        # Broad residual searches visit thousands of files. A full path_snapshot here would hash every file
+        # twice, even though this search examines at most max_bytes. Hits receive a full snapshot when they
+        # become observations; metadata guards are enough for this provisional read.
+        p = norm_path(path)
+        if parent(p) != p:
+            self._v3_plain_chain(parent(p))
+        before = os.lstat(p)
+        if self._v3_reparse(before) or not stat_mod.S_ISREG(before.st_mode):
+            raise OSError("not a plain file")
+        with open(p, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            if self._v3_reparse(st) or self._v3_identity(st) != self._v3_identity(before):
+                raise OSError("file changed before content search")
+            data = fh.read(max_bytes)
+            if self._v3_identity(os.fstat(fh.fileno())) != self._v3_identity(before):
+                raise OSError("file changed during content search")
+        hits = content_hits(data, terms, max_hits=max_hits)
+        if self._v3_identity(os.lstat(p)) != self._v3_identity(before):
+            raise OSError("file changed during content search")
+        return hits
+
+    def shortcut_target(self, path: str) -> str | None:
+        before = self.path_snapshot(path)
+        if before is None or before.kind != "file" or not before.path.lower().endswith(".lnk") or before.size > 1_048_576:
+            return None
+        with open(before.path, "rb") as fh:
+            data = fh.read(1_048_577)
+        claims = shortcut_target_claims_bytes(data)
+        if claims is None:
+            return None
+        linkinfo, relative, has_idlist = claims
+        shell_paths = _shell_link_paths(before.path)
+        if shell_paths is None or self.path_snapshot(path) != before:
+            return None
+        raw, id_path = shell_paths
+        try:
+            actual = norm_path(raw)
+            if alias_problem(actual) or (has_idlist and id_path is None):
+                return None
+            if ctypes.windll.kernel32.GetDriveTypeW(actual[:3]) not in (2, 3):  # removable/fixed, never network
+                return None
+            if id_path is not None and path_key(norm_path(id_path)) != path_key(actual):
+                return None
+            if linkinfo is not None and path_key(linkinfo) != path_key(actual):
+                return None
+            if relative is not None:
+                relative_path = norm_path(ntpath.normpath(ntpath.join(parent(before.path), relative)))
+                if path_key(relative_path) != path_key(actual):
+                    return None
+            if linkinfo is None and id_path is None:
+                return None
+            return actual
+        except ValueError:
+            return None
+
+    def inspect_zip(self, path: str) -> ZipManifest | None:
+        info = self.stat(path)
+        if info is None or info.kind != "file" or info.size > MAX_ZIP_ARCHIVE_BYTES:
+            return None
+        before = self.path_snapshot(path)
+        if before is None or before.kind != "file" or not before.path.lower().endswith(".zip"):
+            return None
+        with open(before.path, "rb") as fh:
+            manifest = inspect_zip_stream(fh, before.path, before.size, before.digest or "")
+        return replace(manifest, snapshot=before) if manifest is not None and self.path_snapshot(path) == before else None
+
+    def _v3_zip_member(self, path: str, member_name: str, expected: ZipManifest | None):
+        manifest = self.inspect_zip(path)
+        if manifest is None or (expected is not None and manifest != expected):
+            return None
+        entry = next((e for e in manifest.entries if e.name == member_name and not e.is_dir), None)
+        return manifest if entry is not None and entry.size <= MAX_ZIP_MEMBER_BYTES else None
+
+    def read_zip_member_excerpt(self, path: str, member_name: str, *, limit: int = 2048,
+                                expected: ZipManifest | None = None) -> FileExcerpt | None:
+        if not 1 <= limit <= 16384:
+            raise ValueError("ZIP excerpt limit must be 1 to 16384 bytes")
+        manifest = self._v3_zip_member(path, member_name, expected)
+        if manifest is None:
+            return None
+        try:
+            with zipfile.ZipFile(manifest.path) as archive, archive.open(member_name) as member:
+                data = member.read(limit)
+        except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+            return None
+        if self.path_snapshot(path) != manifest.snapshot:
+            raise OSError("ZIP changed while a member was read")
+        encoding, value = decode_excerpt(data)
+        return FileExcerpt(f"{manifest.path}!/{member_name}", 0, len(data), encoding, value,
+                           hashlib.sha256(data).hexdigest())
+
+    def zip_member_sha256(self, path: str, member_name: str, *, expected: ZipManifest | None = None) -> str | None:
+        manifest = self._v3_zip_member(path, member_name, expected)
+        if manifest is None:
+            return None
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with zipfile.ZipFile(manifest.path) as archive, archive.open(member_name) as member:
+                for chunk in iter(lambda: member.read(1 << 20), b""):
+                    total += len(chunk)
+                    if total > MAX_ZIP_MEMBER_BYTES:
+                        return None
+                    digest.update(chunk)
+        except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+            return None
+        if self.path_snapshot(path) != manifest.snapshot:
+            raise OSError("ZIP changed while a member was read")
+        return digest.hexdigest()
+
+    @staticmethod
+    def _v3_view(view: str) -> int:
+        if view == "64":
+            return winreg.KEY_WOW64_64KEY
+        if view == "32":
+            return winreg.KEY_WOW64_32KEY
+        raise ValueError("registry view must be '32' or '64'")
+
+    def _v3_open_registry(self, key: str, access: int, view: str):
+        canonical = reg_key(key)
+        hive, _, subkey = canonical.partition("\\")
+        return winreg.OpenKey(HIVES[hive], subkey, _REG_OPTION_OPEN_LINK, access | self._v3_view(view))
+
+    def registry_link_view(self, key: str, *, view: str = "64") -> bool:
+        canonical = reg_key(key)
+        hive, _, subkey = canonical.partition("\\")
+        parts = [part for part in subkey.split("\\") if part]
+        for i in range(1, len(parts) + 1):
+            try:
+                with winreg.OpenKey(HIVES[hive], "\\".join(parts[:i]), _REG_OPTION_OPEN_LINK,
+                                    winreg.KEY_QUERY_VALUE | self._v3_view(view)) as handle:
+                    try:
+                        _, kind = winreg.QueryValueEx(handle, "SymbolicLinkValue")
+                    except FileNotFoundError:
+                        continue
+                    if kind == _REG_LINK:
+                        return True
+            except FileNotFoundError:
+                return False
+        return False
+
+    def registry_values_typed(self, key: str, *, view: str = "64") -> dict[str, RegistryValue] | None:
+        if self.registry_link_view(key, view=view):
+            raise OSError("registry key is or crosses a link")
+        try:
+            with self._v3_open_registry(key, winreg.KEY_QUERY_VALUE, view) as handle:
+                values: dict[str, RegistryValue] = {}
+                i = 0
+                while True:
+                    try:
+                        name, data, kind = winreg.EnumValue(handle, i)
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) == 259:
+                            return values
+                        raise
+                    if i >= 4096:
+                        raise OSError("registry key exceeds 4096 values")
+                    values[name] = registry_value(name, kind, data)
+                    i += 1
+        except FileNotFoundError:
+            return None
+
+    def registry_subkeys_view(self, key: str, *, view: str = "64") -> list[str]:
+        if self.registry_link_view(key, view=view):
+            raise OSError("registry key is or crosses a link")
+        try:
+            with self._v3_open_registry(key, winreg.KEY_ENUMERATE_SUB_KEYS, view) as handle:
+                names = []
+                while True:
+                    try:
+                        names.append(winreg.EnumKey(handle, len(names)))
+                    except OSError as exc:
+                        if getattr(exc, "winerror", None) == 259:
+                            return names
+                        raise
+                    if len(names) > 4096:
+                        raise OSError("registry key exceeds 4096 subkeys")
+        except FileNotFoundError:
+            return []
+
+    def registry_snapshot(self, key: str, *, view: str = "64", deep: bool = False) -> RegistrySnapshot | None:
+        canonical = reg_key(key)
+        if self.registry_link_view(canonical, view=view):
+            raise OSError("registry key is or crosses a link")
+        count = [0]
+
+        def walk(current: str, recursive: bool) -> RegistrySnapshot | None:
+            if current.count("\\") > 64:
+                raise OSError("registry snapshot exceeds 64 key levels")
+            values_dict = self.registry_values_typed(current, view=view)
+            if values_dict is None:
+                return None
+            values = tuple(sorted(values_dict.values(), key=lambda value: value.name.lower()))
+            subkeys = tuple(sorted(self.registry_subkeys_view(current, view=view), key=str.lower))
+            count[0] += 1 + len(values)
+            if count[0] > 4096:
+                raise OSError("registry snapshot exceeds 4096 keys and values")
+            children = []
+            if recursive:
+                for name in subkeys:
+                    child = walk(current + "\\" + name, True)
+                    if child is None:
+                        raise OSError("registry subtree changed during snapshot")
+                    children.append(child)
+            digest = hashlib.sha256(repr((current.lower(), [(v.name.lower(), v.kind, v.digest) for v in values],
+                                          [(n.lower(), c.digest) for n, c in zip(subkeys, children)] if recursive
+                                          else [n.lower() for n in subkeys]))
+                                    .encode("utf-8", "surrogatepass")).hexdigest()
+            return RegistrySnapshot(current, view, values, subkeys, digest, recursive, count[0])
+
+        return walk(canonical, deep)
+
+    # ---------------------------------------------------------- v3 permanent changes
+    def delete_path_permanent(self, path: str, expected: PathSnapshot) -> None:
+        p = norm_path(path)
+        if (parent(p) == p or expected.path != p or expected.kind == "junction" or
+                (expected.kind == "dir" and not expected.deep) or alias_problem(p)):
+            raise OSError("invalid permanent deletion snapshot")
+        actual = self.path_snapshot(p, deep=expected.deep)
+        if actual != expected:
+            raise OSError("path changed since review")
+        self._v3_plain_chain(parent(p))
+        if expected.kind == "file":
+            if self.path_snapshot(p) != expected:
+                raise OSError("file changed immediately before deletion")
+            os.unlink(p)
+            return
+        # A complete, bounded tree is checked before the first irreversible deletion. Reparse points anywhere in
+        # the tree are refused by path_snapshot(deep=True). Leaf checks below also catch late substitutions.
+        pending = [p]
+        entries = []
+        while pending:
+            current = pending.pop()
+            st = os.lstat(current)
+            if self._v3_reparse(st):
+                raise OSError("directory tree acquired a reparse point")
+            entries.append((current, self.path_snapshot(current)))
+            if stat_mod.S_ISDIR(st.st_mode):
+                with os.scandir(current) as children:
+                    pending.extend(child.path for child in children)
+        if len(entries) != expected.entry_count or self.path_snapshot(p, deep=True) != expected:
+            raise OSError("directory changed before deletion")
+        for current, before in reversed(entries):
+            self._v3_plain_chain(parent(current))
+            now = self.path_snapshot(current)
+            if before.kind == "file":
+                if now != before:
+                    raise OSError(f"file changed during deletion: {current}")
+                os.unlink(current)
+            elif before.kind == "dir":
+                # A directory's mtime changes as its reviewed children are removed. Its identity must stay put,
+                # and rmdir itself verifies that no new child appeared.
+                if now is None or now.kind != "dir" or now.identity != before.identity:
+                    raise OSError(f"directory changed during deletion: {current}")
+                os.rmdir(current)
+            else:
+                raise OSError("directory tree contains a reparse point")
+
+    def delete_registry_value_permanent(self, key: str, name: str, *, view: str = "64",
+                                        expected: RegistryValue) -> None:
+        canonical = reg_key(key)
+        if self.registry_link_view(canonical, view=view):
+            raise OSError("registry key is or crosses a link")
+        values = self.registry_values_typed(canonical, view=view) or {}
+        current = next((v for v in values.values() if v.name.lower() == name.lower()), None)
+        if current is None or current != expected:
+            raise OSError("registry value changed since review")
+        with self._v3_open_registry(canonical, winreg.KEY_SET_VALUE | winreg.KEY_QUERY_VALUE, view) as handle:
+            data, kind = winreg.QueryValueEx(handle, name)
+            if registry_value(name, kind, data) != expected or self.registry_link_view(canonical, view=view):
+                raise OSError("registry value changed before deletion")
+            winreg.DeleteValue(handle, name)
+
+    def delete_registry_key_permanent(self, key: str, *, view: str = "64",
+                                      expected: RegistrySnapshot) -> None:
+        canonical = reg_key(key)
+        if (expected.key != canonical or expected.view != view or not expected.deep or
+                not canonical.lower().startswith(("hkcu\\software\\", "hklm\\software\\"))):
+            raise OSError("invalid registry deletion snapshot")
+        if self.registry_snapshot(canonical, view=view, deep=True) != expected:
+            raise OSError("registry key changed since review")
+        pending = [canonical]
+        before: dict[str, RegistrySnapshot] = {}
+        while pending:
+            current = pending.pop()
+            snap = self.registry_snapshot(current, view=view)
+            if snap is None:
+                raise OSError("registry subtree changed before deletion")
+            before[current] = snap
+            pending.extend(current + "\\" + name for name in snap.subkeys)
+        if len(before) + sum(len(s.values) for s in before.values()) != expected.entry_count:
+            raise OSError("registry subtree changed before deletion")
+        for current in sorted(before, key=lambda item: item.count("\\"), reverse=True):
+            if self.registry_link_view(current, view=view):
+                raise OSError("registry subtree acquired a link")
+            snap = self.registry_snapshot(current, view=view)
+            if snap is None or snap.values != before[current].values or snap.subkeys:
+                raise OSError(f"registry subtree changed during deletion: {current}")
+            parent_key, _, leaf = current.rpartition("\\")
+            with self._v3_open_registry(parent_key, winreg.KEY_ENUMERATE_SUB_KEYS | winreg.KEY_WRITE, view) as handle:
+                if self.registry_link_view(parent_key, view=view):
+                    raise OSError("registry key parent acquired a link")
+                winreg.DeleteKeyEx(handle, leaf, self._v3_view(view), 0)
 
     # ---------------------------------------------------------------- changes
     @staticmethod

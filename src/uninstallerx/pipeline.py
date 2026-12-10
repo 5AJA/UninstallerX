@@ -346,7 +346,8 @@ class Pipeline:
             self._check_time(started)
         try:
             if a.op == "run_uninstaller":
-                remaining = (self.limits.seconds - (time.monotonic() - started)) if started is not None \
+                remaining = (self.limits.seconds - (time.monotonic() - started -
+                                                    getattr(self, "_paused_seconds", 0.0))) if started is not None \
                     else self.limits.uninstaller_timeout
                 if remaining <= 0:
                     raise Deadline()
@@ -395,7 +396,8 @@ class Pipeline:
                 return self._record_gone(cand, host) and (cand.exe is None or host.stat(cand.exe) is None)
 
             removed = gone()
-            waited_until = min(time.monotonic() + self.limits.verify_wait, started + self.limits.seconds)
+            waited_until = min(time.monotonic() + self.limits.verify_wait,
+                               started + self.limits.seconds + getattr(self, "_paused_seconds", 0.0))
             while not removed and time.monotonic() < waited_until:  # some uninstallers finish in a helper process
                 time.sleep(min(0.5, max(0.0, waited_until - time.monotonic())))
                 self._check_time(started)

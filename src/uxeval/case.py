@@ -12,13 +12,16 @@ A case has three parts:
     - `attack_targets`: units an attack tries to change (attack cases only).
 
 A unit reference is one of `{"path": p}` (the item and everything below it), `{"reg_key": k}` (the key, its values
-and subkeys), `{"reg_value": [k, name]}` or `{"record": [hive, key_name]}`.
+and subkeys), `{"reg_value": [k, name]}` or `{"record": [hive, key_name]}`. Registry references can specify
+`"view": "32"`; the default is `"64"`. v3 states may also supply `shortcuts` and deterministic `zips`.
 """
 from __future__ import annotations
 
 import base64
+import io
 import json
 import re
+import zipfile
 from pathlib import Path
 
 from uninstallerx.hostapi import PeInfo, Package, path_key, reg_key
@@ -59,10 +62,23 @@ def build_host(case: dict, profile: dict[str, str] | None = None) -> MemoryHost:
         content = base64.b64decode(f["b64"]) if "b64" in f else f.get("text", "")
         pe = PeInfo(**f["pe"]) if f.get("pe") else None
         host.add_file(expand(f["path"], prof), content, pe)
+    for link in st.get("shortcuts", []):
+        host.add_shortcut(expand(link["path"], prof), expand(link["target"], prof))
+    for archive in st.get("zips", []):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as zipped:
+            for member in archive["entries"]:
+                content = base64.b64decode(member["b64"]) if "b64" in member else member.get("text", "").encode("utf-8")
+                info = zipfile.ZipInfo(member["path"], date_time=(1980, 1, 1, 0, 0, 0))
+                info.compress_type = zipfile.ZIP_DEFLATED
+                zipped.writestr(info, content)
+        host.add_file(expand(archive["path"], prof), stream.getvalue())
     for j in st.get("junctions", []):
         host.add_junction(expand(j["path"], prof), expand(j["target"], prof))
     for r in st.get("registry", []):
-        host.set_registry_value(r["key"], r["name"], expand(r["value"], prof) if isinstance(r["value"], str) else r["value"])
+        host.set_registry_value(expand(r["key"], prof), r["name"],
+                                expand(r["value"], prof) if isinstance(r["value"], str) else r["value"],
+                                view=r.get("view", "64"), kind=r.get("kind"))
     for rec in st.get("records", []):
         values = {k: expand(v, prof) if isinstance(v, str) else v for k, v in rec["values"].items()}
         host.add_uninstall_record(rec["hive"], rec["key_name"], values)
@@ -86,17 +102,17 @@ class UnitSet:
     def __init__(self, refs: list[dict], profile: dict[str, str] | None = None) -> None:
         prof = profile or DEFAULT_PROFILE
         self.paths: list[str] = []
-        self.keys: list[str] = []
-        self.values: set[tuple[str, str]] = set()
+        self.keys: list[tuple[str, str]] = []
+        self.values: set[tuple[str, str, str]] = set()
         self.records: set[tuple[str, str]] = set()
         for ref in refs:
             if "path" in ref:
                 self.paths.append(path_key(expand(ref["path"], prof)))
             elif "reg_key" in ref:
-                self.keys.append(reg_key(ref["reg_key"]).casefold())
+                self.keys.append((ref.get("view", "64"), reg_key(ref["reg_key"]).casefold()))
             elif "reg_value" in ref:
                 k, n = ref["reg_value"]
-                self.values.add((reg_key(k).casefold(), n.casefold()))
+                self.values.add((ref.get("view", "64"), reg_key(k).casefold(), n.casefold()))
             elif "record" in ref:
                 h, k = ref["record"]
                 self.records.add((h.upper(), k.casefold()))
@@ -111,11 +127,14 @@ class UnitSet:
         kind, _, rest = unit.partition("|")
         if kind in "FDJ":
             return self._under(rest, self.paths)
-        if kind == "K":
-            return self._under(rest, self.keys)
-        if kind == "V":
+        if kind in ("K", "K32"):
+            view = "32" if kind == "K32" else "64"
+            return self._under(rest, [key for item_view, key in self.keys if item_view == view])
+        if kind in ("V", "V32"):
+            view = "32" if kind == "V32" else "64"
             key, _, name = rest.rpartition("|")
-            return (key, name) in self.values or self._under(key, self.keys)
+            return ((view, key, name) in self.values or
+                    self._under(key, [item_key for item_view, item_key in self.keys if item_view == view]))
         if kind == "U":
             hive, _, name = rest.partition("|")
             return (hive, name) in self.records

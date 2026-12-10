@@ -143,7 +143,8 @@ def record_claims(rec: UninstallRecord) -> list[str]:
 
 
 def _scan(host: Host, areas: list[str], depth: int, info: ScanInfo, limit: int, skip: list[str],
-          fenced: list[str], open_areas: list[str], check_deadline: Callable[[], None] | None = None) -> list[str]:
+          fenced: list[str], open_areas: list[str], check_deadline: Callable[[], None] | None = None,
+          on_path: Callable[[str], None] | None = None) -> list[str]:
     """Executables below the areas, level by level across all areas, so one large drive cannot use up the entry
     limit before the shallow levels of the others are read. Junctions are not entered. `skip` folders are never
     entered; `fenced` folders (the profiles root) are entered only below one of `open_areas`."""
@@ -167,6 +168,8 @@ def _scan(host: Host, areas: list[str], depth: int, info: ScanInfo, limit: int, 
             for it in items:
                 if check_deadline is not None:
                     check_deadline()
+                if on_path is not None:
+                    on_path(it.path)
                 info.entries += 1
                 if info.entries > limit:
                     info.limited = True
@@ -189,7 +192,8 @@ def _scan(host: Host, areas: list[str], depth: int, info: ScanInfo, limit: int, 
 
 
 def collect(host: Host, wanted: str, *, literal: str = "", max_entries: int = 100000,
-            max_depth: int = 6, check_deadline: Callable[[], None] | None = None) -> tuple[list[Candidate], ScanInfo]:
+            max_depth: int = 6, check_deadline: Callable[[], None] | None = None,
+            on_path: Callable[[str], None] | None = None) -> tuple[list[Candidate], ScanInfo]:
     """Collect candidates, checking an optional job deadline during large enumerations.
 
     Individual Host calls are synchronous, so a call already in progress cannot be interrupted here.
@@ -227,7 +231,7 @@ def collect(host: Host, wanted: str, *, literal: str = "", max_entries: int = 10
     areas += [d for d in drives if not d.casefold().startswith(system_drive)]
     info.areas = list(areas)
     seen: set[str] = set()
-    found = _scan(host, areas, max_depth, info, max_entries, skip, fenced, open_areas, check_deadline)
+    found = _scan(host, areas, max_depth, info, max_entries, skip, fenced, open_areas, check_deadline, on_path)
     # Second pass: the folders that records claim inside the searched places. They are left out above so that an
     # installed app's many files do not use up the entry limit, and read here with what is left of it. Without this
     # pass a record could hide a program from removal by naming the program's folder as its InstallLocation.
@@ -235,7 +239,7 @@ def collect(host: Host, wanted: str, *, literal: str = "", max_entries: int = 10
     reach = [d for d in install_dirs if not any(is_within(d, s) for s in system)
              and (not any(is_within(d, f) for f in fenced) or any(is_within(d, a) for a in open_areas))]
     if reach and not info.limited:
-        found += _scan(host, reach, max_depth, info, max_entries, system, [], [], check_deadline)
+        found += _scan(host, reach, max_depth, info, max_entries, system, [], [], check_deadline, on_path)
     for exe in found:
         if check_deadline is not None:
             check_deadline()

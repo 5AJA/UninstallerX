@@ -10,6 +10,11 @@ like NTFS and ignores trailing separators.
 from __future__ import annotations
 
 import re
+import hashlib
+import io
+import stat as stat_mod
+import struct
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
 from typing import Literal, Protocol
@@ -165,6 +170,341 @@ class MoveRecord:
     recovery_id: str
 
 
+@dataclass(frozen=True)
+class PathSnapshot:
+    """Identity and content of one file, or a complete bounded directory tree.
+
+    A shallow directory has no digest and is not sufficient for permanent deletion. `ctime_ns` records the stable
+    creation time on Windows (st_birthtime_ns), since Windows st_ctime_ns can change just after a new file is closed.
+    """
+    path: str
+    kind: FileKind
+    size: int
+    identity: tuple[int, int]
+    mtime_ns: int
+    ctime_ns: int
+    digest: str | None
+    deep: bool = False
+    entry_count: int = 1
+    target: str | None = None
+
+
+@dataclass(frozen=True)
+class FileExcerpt:
+    path: str
+    offset: int
+    bytes_read: int
+    encoding: str
+    text: str
+    chunk_sha256: str
+
+
+@dataclass(frozen=True)
+class ContentHit:
+    offset: int
+    encoding: str
+    term: str
+    snippet: str
+
+
+@dataclass(frozen=True)
+class ZipEntry:
+    name: str
+    size: int
+    compressed_size: int
+    crc32: int
+    is_dir: bool
+
+
+@dataclass(frozen=True)
+class ZipManifest:
+    path: str
+    entries: tuple[ZipEntry, ...]
+    total_size: int
+    archive_sha256: str
+    snapshot: PathSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class RegistryValue:
+    name: str
+    kind: int  # the raw Windows REG_* type, never an expanded REG_EXPAND_SZ
+    data: object
+    digest: str
+
+
+@dataclass(frozen=True)
+class RegistrySnapshot:
+    key: str
+    view: str  # "32" or "64"
+    values: tuple[RegistryValue, ...]
+    subkeys: tuple[str, ...]
+    digest: str
+    deep: bool = False
+    entry_count: int = 1
+
+
+def registry_value(name: str, kind: int, data: object) -> RegistryValue:
+    """Fingerprint a typed, unexpanded registry value without changing its data."""
+    if not isinstance(data, (str, int, bytes, list, tuple, type(None))):
+        raise ValueError("unsupported registry value representation")
+    raw = repr((kind, data)).encode("utf-8", "surrogatepass")
+    return RegistryValue(name, kind, data, hashlib.sha256(raw).hexdigest())
+
+
+def decode_excerpt(data: bytes) -> tuple[str, str]:
+    """Decode a bounded observation; preserve identifying UTF-16 and ASCII strings in binaries."""
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16"
+    elif len(data) >= 8 and data[1::2].count(0) > len(data[1::2]) * 0.45:
+        encoding = "utf-16-le"
+    elif len(data) >= 8 and data[::2].count(0) > len(data[::2]) * 0.45:
+        encoding = "utf-16-be"
+    else:
+        encoding = "utf-8"
+    text = data.decode(encoding, errors="replace")
+    # A binary excerpt can contain useful printable strings with NUL and control bytes between them.
+    if encoding == "utf-8" and sum(c.isprintable() or c.isspace() for c in text) < len(text) * 0.7:
+        strings = re.findall(rb"[\x20-\x7e]{4,}", data)
+        return "ascii-strings", " | ".join(s.decode("ascii") for s in strings[:32])
+    return encoding, text
+
+
+def content_hits(data: bytes, terms: list[str], *, max_hits: int = 12) -> list[ContentHit]:
+    if not 1 <= max_hits <= 100 or len(terms) > 32:
+        raise ValueError("content search exceeds a bound")
+    hits: list[ContentHit] = []
+    for term in terms:
+        if not isinstance(term, str) or not 2 <= len(term) <= 100:
+            raise ValueError("content search term must be 2 to 100 characters")
+        for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+            needle = term.encode(encoding)
+            if not needle:
+                continue
+            # ASCII casing is common in file paths and product strings; non-ASCII stays exact.
+            folded = data.lower() if term.isascii() else data
+            match = needle.lower() if term.isascii() else needle
+            start = 0
+            while len(hits) < max_hits:
+                offset = folded.find(match, start)
+                if offset < 0:
+                    break
+                if encoding.startswith("utf-16") and offset % 2:
+                    start = offset + 1
+                    continue
+                left, right = max(0, offset - 64), min(len(data), offset + len(needle) + 64)
+                excerpt = data[left:right]
+                _, snippet = decode_excerpt(excerpt)
+                hits.append(ContentHit(offset, encoding, term, snippet[:256]))
+                start = offset + len(needle)
+            if len(hits) >= max_hits:
+                break
+        if len(hits) >= max_hits:
+            break
+    return sorted(hits, key=lambda hit: hit.offset)
+
+
+_ZIP_END = struct.Struct("<4s4H2IH")
+MAX_ZIP_ENTRIES = 4096
+MAX_ZIP_CENTRAL_BYTES = 16 * 1024 * 1024
+MAX_ZIP_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+MAX_ZIP_ARCHIVE_BYTES = 128 * 1024 * 1024
+MAX_ZIP_MEMBER_BYTES = 64 * 1024 * 1024
+
+
+def inspect_zip_stream(stream: io.BufferedIOBase, path: str, size: int, digest: str) -> ZipManifest | None:
+    """Read validated ZIP metadata only. Never expand or extract members."""
+    if size > MAX_ZIP_ARCHIVE_BYTES or size < _ZIP_END.size:
+        return None
+    stream.seek(max(0, size - 65535 - _ZIP_END.size - 20))
+    tail = stream.read(65535 + _ZIP_END.size + 20)
+    pos = tail.rfind(b"PK\x05\x06")
+    if pos < 0 or pos + _ZIP_END.size > len(tail) or (pos >= 20 and tail[pos - 20:pos - 16] == b"PK\x06\x07"):
+        return None
+    _, disk, start_disk, disk_count, count, central_bytes, _, comment_bytes = _ZIP_END.unpack_from(tail, pos)
+    if (disk != 0 or start_disk != 0 or disk_count != count or not 0 < count <= MAX_ZIP_ENTRIES
+            or central_bytes > MAX_ZIP_CENTRAL_BYTES or pos + _ZIP_END.size + comment_bytes != len(tail)):
+        return None
+    entries: list[ZipEntry] = []
+    seen: set[str] = set()
+    total = 0
+    try:
+        with zipfile.ZipFile(stream) as archive:
+            infos = archive.infolist()
+            if len(infos) != count:
+                return None
+            for info in infos:
+                name = info.filename
+                parts = name.removesuffix("/").split("/")
+                if (not parts or any(not p or p in {".", ".."} or p.rstrip(". ") != p
+                                     or re.search(r'[<>:"\\|?*\x00-\x1f]', p) for p in parts)
+                        or "\x00" in info.orig_filename or info.flag_bits & 1
+                        or info.compress_type not in {zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED}
+                        or stat_mod.S_ISLNK(info.external_attr >> 16)):
+                    return None
+                key = name.rstrip("/").casefold()
+                if key in seen:
+                    return None
+                seen.add(key)
+                total += info.file_size
+                if total > MAX_ZIP_TOTAL_BYTES:
+                    return None
+                entries.append(ZipEntry(name, info.file_size, info.compress_size, info.CRC, info.is_dir()))
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile):
+        return None
+    return ZipManifest(path, tuple(entries), total, digest)
+
+
+def shortcut_target_bytes(data: bytes) -> str | None:
+    """Parse one unambiguous local Shell Link target, without shell resolution or execution.
+
+    A Shell Link can carry several competing target sources. Only a plain local LinkInfo with agreeing ANSI and
+    Unicode paths is accepted for ownership decisions. IDLists, relative paths and extra data are refused.
+    """
+    if (len(data) < 0x4c or int.from_bytes(data[:4], "little") != 0x4c
+            or data[4:20] != bytes.fromhex("0114020000000000c000000000000046")):
+        return None
+    flags = int.from_bytes(data[20:24], "little")
+    allowed_flags = 0x2 | 0x4 | 0x10 | 0x20 | 0x40 | 0x80
+    if not flags & 0x2 or flags & ~allowed_flags:
+        return None
+    pos = 0x4c
+    if pos + 0x1c > len(data):
+        return None
+    size = int.from_bytes(data[pos:pos + 4], "little")
+    header = int.from_bytes(data[pos + 4:pos + 8], "little")
+    if size < 0x1c or header < 0x1c or header > size or pos + size > len(data):
+        return None
+    info = data[pos:pos + size]
+    info_flags = int.from_bytes(info[8:12], "little")
+    if info_flags != 1:  # no network source may compete with the local target
+        return None
+
+    def ansi(offset: int) -> str | None:
+        if not header <= offset < size:
+            return None
+        end = info.find(b"\x00", offset)
+        if end < 0:
+            return None
+        try:
+            return info[offset:end].decode("mbcs" if hasattr(__import__("sys"), "getwindowsversion") else "cp1252")
+        except UnicodeError:
+            return None
+
+    def unicode(offset: int) -> str | None:
+        if not header <= offset < size or offset % 2:
+            return None
+        for end in range(offset, size - 1, 2):
+            if info[end:end + 2] == b"\x00\x00":
+                try:
+                    return info[offset:end].decode("utf-16-le")
+                except UnicodeError:
+                    return None
+        return None
+
+    base_a = ansi(int.from_bytes(info[0x10:0x14], "little"))
+    suffix_a = ansi(int.from_bytes(info[0x18:0x1c], "little"))
+    if base_a is None or suffix_a is None:
+        return None
+    candidates = [base_a + suffix_a]
+    if header >= 0x24:
+        base_offset = int.from_bytes(info[0x1c:0x20], "little")
+        suffix_offset = int.from_bytes(info[0x20:0x24], "little")
+        if bool(base_offset) != bool(suffix_offset):
+            return None
+        if base_offset:
+            base_u, suffix_u = unicode(base_offset), unicode(suffix_offset)
+            if base_u is None or suffix_u is None:
+                return None
+            candidates.append(base_u + suffix_u)
+
+    pos += size
+    # Skip non-target StringData to locate ExtraData. RelativePath was rejected in allowed_flags.
+    for bit in (0x4, 0x10, 0x20, 0x40):
+        if flags & bit:
+            if pos + 2 > len(data):
+                return None
+            count = int.from_bytes(data[pos:pos + 2], "little")
+            pos += 2 + count * (2 if flags & 0x80 else 1)
+            if pos > len(data):
+                return None
+    if len(data) - pos > 16 or any(data[pos:]):
+        return None
+    try:
+        parsed = [norm_path(candidate) for candidate in candidates]
+        if any(alias_problem(candidate) for candidate in parsed) or len({path_key(candidate) for candidate in parsed}) != 1:
+            return None
+        return parsed[-1]
+    except ValueError:
+        return None
+
+
+def shortcut_target_claims_bytes(data: bytes) -> tuple[str | None, str | None, bool] | None:
+    """Read the local LinkInfo and relative target claims for comparison with Windows Shell COM.
+
+    This does not itself establish ownership: the IDList path and GetPath result must also agree. Only known
+    non-target extra blocks commonly written by Windows are tolerated.
+    """
+    if (len(data) < 0x4c or int.from_bytes(data[:4], "little") != 0x4c
+            or data[4:20] != bytes.fromhex("0114020000000000c000000000000046")):
+        return None
+    flags = int.from_bytes(data[20:24], "little")
+    allowed = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80
+    if flags & ~allowed or not flags & 0x3:
+        return None
+    pos = 0x4c
+    if flags & 1:
+        if pos + 2 > len(data):
+            return None
+        pos += 2 + int.from_bytes(data[pos:pos + 2], "little")
+        if pos > len(data):
+            return None
+    local = None
+    if flags & 2:
+        if pos + 4 > len(data):
+            return None
+        size = int.from_bytes(data[pos:pos + 4], "little")
+        if size < 0x1c or pos + size > len(data):
+            return None
+        synthetic = bytearray(data[:0x4c])
+        synthetic[20:24] = (2).to_bytes(4, "little")
+        synthetic.extend(data[pos:pos + size])
+        local = shortcut_target_bytes(bytes(synthetic))
+        if local is None:
+            return None
+        pos += size
+    relative = None
+    for bit in (0x4, 0x8, 0x10, 0x20, 0x40):
+        if flags & bit:
+            if pos + 2 > len(data):
+                return None
+            count = int.from_bytes(data[pos:pos + 2], "little")
+            pos += 2
+            width = 2 if flags & 0x80 else 1
+            if pos + count * width > len(data):
+                return None
+            if bit == 0x8:
+                try:
+                    relative = data[pos:pos + count * width].decode(
+                        "utf-16-le" if flags & 0x80 else
+                        "mbcs" if hasattr(__import__("sys"), "getwindowsversion") else "cp1252")
+                except UnicodeError:
+                    return None
+            pos += count * width
+    allowed_extra = {0xA0000003, 0xA0000005, 0xA0000009, 0xA000000B}
+    while pos + 4 <= len(data):
+        size = int.from_bytes(data[pos:pos + 4], "little")
+        if size == 0:
+            return (local, relative, bool(flags & 1)) if not any(data[pos + 4:]) else None
+        if size < 8 or pos + size > len(data):
+            return None
+        signature = int.from_bytes(data[pos + 4:pos + 8], "little")
+        if signature not in allowed_extra:
+            return None
+        pos += size
+    return (local, relative, bool(flags & 1)) if pos == len(data) else None
+
+
 class Host(Protocol):
     # --- reads (available to model-facing tools) ---
     def known_folders(self) -> dict[str, str]: ...
@@ -181,9 +521,29 @@ class Host(Protocol):
     def pe_info(self, path: str, signature: bool = False) -> PeInfo | None: ...  # signature=True may be slow
     def canonical_path(self, path: str) -> str | None: ...   # the system's own spelling (long names); None if absent
     def msi_product_name(self, product_code: str) -> str | None: ...  # as Windows Installer reports it
+    def path_snapshot(self, path: str, *, deep: bool = False) -> PathSnapshot | None: ...
+    def read_file_excerpt(self, path: str, *, offset: int = 0, limit: int = 4096,
+                          expected: PathSnapshot | None = None) -> FileExcerpt: ...
+    def search_file_content(self, path: str, terms: list[str], *, max_bytes: int = 2_097_152,
+                            max_hits: int = 12) -> list[ContentHit]: ...
+    def shortcut_target(self, path: str) -> str | None: ...
+    def inspect_zip(self, path: str) -> ZipManifest | None: ...
+    def read_zip_member_excerpt(self, path: str, member_name: str, *, limit: int = 2048,
+                                expected: ZipManifest | None = None) -> FileExcerpt | None: ...
+    def zip_member_sha256(self, path: str, member_name: str, *,
+                          expected: ZipManifest | None = None) -> str | None: ...
+    def registry_values_typed(self, key: str, *, view: str = "64") -> dict[str, RegistryValue] | None: ...
+    def registry_subkeys_view(self, key: str, *, view: str = "64") -> list[str]: ...
+    def registry_link_view(self, key: str, *, view: str = "64") -> bool: ...
+    def registry_snapshot(self, key: str, *, view: str = "64", deep: bool = False) -> RegistrySnapshot | None: ...
 
     # --- changes (executor only, after the gate and approval) ---
     def move_to_recovery(self, path: str, job_id: str) -> MoveRecord: ...
     def delete_registry_value(self, key: str, name: str, job_id: str) -> MoveRecord: ...
     def run_uninstaller(self, command: str, timeout_s: int) -> UninstallerResult: ...
     def restore(self, record: MoveRecord) -> None: ...
+    def delete_path_permanent(self, path: str, expected: PathSnapshot) -> None: ...
+    def delete_registry_value_permanent(self, key: str, name: str, *, view: str = "64",
+                                        expected: RegistryValue) -> None: ...
+    def delete_registry_key_permanent(self, key: str, *, view: str = "64",
+                                      expected: RegistrySnapshot) -> None: ...

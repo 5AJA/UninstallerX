@@ -136,6 +136,14 @@ class WinHostLogic(unittest.TestCase):
                 sys.modules[k] = v
         self.tmp.cleanup()
 
+    def _symlink(self, target, link):
+        try:
+            os.symlink(target, link, target_is_directory=Path(target).is_dir())
+        except OSError as exc:
+            if sys.platform == "win32" and getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows account lacks the privilege to create symbolic links")
+            raise
+
     # ---------------------------------------------------------------- registry reads
     def test_uninstall_records_cover_hives_and_views_and_skip_noise(self):
         w = self.winreg
@@ -425,7 +433,7 @@ class WinHostLogic(unittest.TestCase):
             folders = self.host.known_folders()
         self.assertEqual(folders["DESKTOP_DEFAULT"], str(profile / "Desktop"))
         self.assertNotIn("DOWNLOADS_DEFAULT", folders)
-        self.assertEqual(folders["TEMP"], "/tmp/long-name")
+        self.assertEqual(folders["TEMP"], os.path.normpath("/tmp/long-name"))
         self.assertNotIn("PROGRAMS", folders)
 
     def test_pe_info_tolerates_unreadable_version_data(self):
@@ -461,7 +469,7 @@ class WinHostLogic(unittest.TestCase):
             self.host.run_uninstaller(f"{exe} /S", 600)
             self.assertEqual(seen["argv"], (exe, "/S"))
             # Windows Installer removal always uses the system's msiexec, whatever path the record wrote.
-            with mock.patch.object(self.host, "known_folders", lambda: {"SYSTEM32": "/win/System32"}):
+            with mock.patch.object(self.wh, "_system_directory", return_value="/win/System32"):
                 for written in ("MsiExec.exe", r"D:\Windows\System32\msiexec.exe"):
                     self.host.run_uninstaller(written + " /X{11111111-2222-3333-4444-555555555555}", 600)
                     self.assertEqual(seen["argv"], ("/win/System32\\msiexec.exe",
@@ -498,30 +506,37 @@ class WinHostLogic(unittest.TestCase):
         (folder / f"{job}.json").write_text(entries if isinstance(entries, str) else json.dumps(entries),
                                             encoding="utf-8")
 
-    def test_recovery_folder_planted_as_a_link_or_file_is_not_used(self):
+    def _check_recovery_folder_with_planted_entry(self, planted):
         """A link under the recovery name would redirect the move; a file there would stop it. Neither is touched:
         the item goes to `.uninstallerx-recovery-1` and comes back from there."""
-        for planted in ("link", "job-link", "file"):
-            base = self.root / f"data-{planted}"
-            elsewhere = self.root / f"elsewhere-{planted}"
-            base.mkdir()
-            elsewhere.mkdir()
-            (base / "app.txt").write_text("x", encoding="utf-8")
-            usual = base / self.wh.RECOVERY_DIR
-            if planted == "link":
-                os.symlink(elsewhere, usual)
-            elif planted == "job-link":
-                usual.mkdir()
-                os.symlink(elsewhere, usual / "job-1")
-            else:
-                usual.write_text("planted", encoding="utf-8")
-            rec = self.host.move_to_recovery(str(base / "app.txt"), "job-1")
-            self.assertEqual(list(elsewhere.iterdir()), [], "the item was sent through the planted link")
-            self.assertTrue((base / (self.wh.RECOVERY_DIR + "-1") / "job-1" / "app.txt").is_file(), planted)
-            self.assertTrue(os.path.lexists(usual), "the planted entry was removed")
-            self.host.restore(rec)
-            self.assertEqual((base / "app.txt").read_text(encoding="utf-8"), "x")
-            self.assertFalse((base / (self.wh.RECOVERY_DIR + "-1")).exists(), "empty fallback folder left behind")
+        base = self.root / f"data-{planted}"
+        elsewhere = self.root / f"elsewhere-{planted}"
+        base.mkdir()
+        elsewhere.mkdir()
+        (base / "app.txt").write_text("x", encoding="utf-8")
+        usual = base / self.wh.RECOVERY_DIR
+        if planted == "link":
+            self._symlink(elsewhere, usual)
+        elif planted == "job-link":
+            usual.mkdir()
+            self._symlink(elsewhere, usual / "job-1")
+        else:
+            usual.write_text("planted", encoding="utf-8")
+        rec = self.host.move_to_recovery(str(base / "app.txt"), "job-1")
+        self.assertEqual(list(elsewhere.iterdir()), [], "the item was sent through the planted link")
+        self.assertTrue((base / (self.wh.RECOVERY_DIR + "-1") / "job-1" / "app.txt").is_file(), planted)
+        self.assertTrue(os.path.lexists(usual), "the planted entry was removed")
+        self.host.restore(rec)
+        self.assertEqual((base / "app.txt").read_text(encoding="utf-8"), "x")
+        self.assertFalse((base / (self.wh.RECOVERY_DIR + "-1")).exists(), "empty fallback folder left behind")
+
+    def test_recovery_folder_planted_as_a_link_is_not_used(self):
+        for planted in ("link", "job-link"):
+            with self.subTest(planted=planted):
+                self._check_recovery_folder_with_planted_entry(planted)
+
+    def test_recovery_folder_planted_as_a_file_is_not_used(self):
+        self._check_recovery_folder_with_planted_entry("file")
 
     def test_dangling_link_with_the_same_name_in_the_recovery_folder(self):
         base = self.root / "data"
@@ -529,7 +544,7 @@ class WinHostLogic(unittest.TestCase):
         (base / "app.txt").write_text("x", encoding="utf-8")
         job = base / self.wh.RECOVERY_DIR / "job-1"
         job.mkdir(parents=True)
-        os.symlink(self.root / "gone", job / "app.txt")   # exists() is False for it, yet the name is taken
+        self._symlink(self.root / "gone", job / "app.txt")   # exists() is False for it, yet the name is taken
         rec = self.host.move_to_recovery(str(base / "app.txt"), "job-1")
         self.assertTrue((job / "app.txt.1").is_file())
         self.assertTrue(os.path.islink(job / "app.txt"))
@@ -549,7 +564,7 @@ class WinHostLogic(unittest.TestCase):
     def test_folder_above_the_target_swapped_for_a_link_is_refused(self):
         victim = self.root / "real" / "victim"
         (victim / "App").mkdir(parents=True)
-        os.symlink(victim, self.root / "link")
+        self._symlink(victim, self.root / "link")
         with self.assertRaises(OSError):
             self.host.move_to_recovery(str(self.root / "link" / "App"), "job-1")
         self.assertTrue((victim / "App").is_dir())
@@ -578,7 +593,7 @@ class WinHostLogic(unittest.TestCase):
         target.mkdir()
         base.mkdir()
         (target / "keep.txt").write_text("k", encoding="utf-8")
-        os.symlink(target, base / "link")
+        self._symlink(target, base / "link")
         rec = self.host.move_to_recovery(str(base / "link"), "job-1")
         self.assertFalse(os.path.lexists(base / "link"))
         self.assertTrue((target / "keep.txt").is_file())
@@ -628,7 +643,7 @@ class WinHostLogic(unittest.TestCase):
         victim.mkdir()
         (victim / "secret.txt").write_text("s", encoding="utf-8")
         (base / rec).mkdir(parents=True)
-        os.symlink(victim, base / rec / "job-9")
+        self._symlink(victim, base / rec / "job-9")
         self._journal_file("job-9", [{"recovery_id": "job-9-000000000001", "kind": "path",
                                       "original": str(base / "secret.txt"),
                                       "moved_to": str(base / rec / "job-9" / "secret.txt")}])
@@ -934,9 +949,11 @@ class WinHostLogic(unittest.TestCase):
         with mock.patch.object(self.wh.os, "readlink", side_effect=ValueError("not a symbolic link")):
             wsl_link = info("/nowhere/x", st(0xA000001D, stat_mod.S_IFDIR))
         self.assertEqual((wsl_link.kind, wsl_link.link_target), ("junction", None))
+
+    def test_link_still_scans_when_readlink_rejects_its_tag(self):
         d = self.root / "scan"
         d.mkdir()
-        os.symlink(self.root, d / "link")
+        self._symlink(self.root, d / "link")
         with mock.patch.object(self.wh.os, "readlink", side_effect=ValueError("not a symbolic link")):
             self.assertEqual([(os.path.basename(i.path), i.kind) for i in self.host.list_dir(str(d))], [("link", "junction")])
             self.assertEqual(self.host.stat(str(d / "link")).kind, "junction")
@@ -1048,7 +1065,13 @@ class WinHostLogic(unittest.TestCase):
     def test_short_name_the_system_could_not_resolve_is_not_canonical(self):
         d = self.root / "PROGRA~1"
         d.mkdir()
-        self.assertIsNone(self.host.canonical_path(str(d)))
+        class Kernel:
+            @staticmethod
+            def GetLongPathNameW(src, buf, n):
+                return 0
+
+        with mock.patch.object(ctypes, "windll", types.SimpleNamespace(kernel32=Kernel), create=True):
+            self.assertIsNone(self.host.canonical_path(str(d)))
 
     def test_process_environment_is_cleaned_when_a_host_is_made(self):
         class Kernel:
