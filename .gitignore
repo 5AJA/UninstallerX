@@ -1,7 +1,13 @@
 __pycache__/
 *.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+uv.lock
 .local/
 build/
 dist/
 *.spec
 CYD632.md
+results/phase1/superseded/
+results/**/*.log

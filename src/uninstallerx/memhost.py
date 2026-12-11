@@ -17,13 +17,20 @@ from __future__ import annotations
 import hashlib
 import io
 import itertools
+import time
 import zipfile
 from dataclasses import dataclass, field, replace
 
-from .hostapi import (MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_MEMBER_BYTES, ContentHit, FileExcerpt, FileInfo,
-                      MoveRecord, Package, PathSnapshot, PeInfo,
-                      RegistrySnapshot, RegistryValue, UninstallRecord, UninstallerResult, ZipManifest, content_hits,
-                      alias_problem, decode_excerpt, inspect_zip_stream, name_of, norm_path, parent, path_key, reg_key,
+from .hostapi import (MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_METADATA_IMAGE_BYTES,
+                      MAX_ZIP_METADATA_SECONDS, MAX_ZIP_MEMBER_BYTES, MAX_ZIP_HASH_SECONDS,
+                      MSI_CFB_SIGNATURE, MSI_MAX_IMAGE_BYTES, MsiMetadata,
+                      ISO_SECTOR_SIZE, ISO_DESCRIPTOR_START, ISO_MAX_DESCRIPTORS, ISO_MAX_IMAGE_BYTES,
+                      ContentHit, FileExcerpt, FileInfo, FileStamp,
+                      IsoMetadata, MoveRecord, Package, PathSnapshot, PeInfo,
+                      RegistrySnapshot, RegistryValue, UninstallRecord, UninstallerResult, ZipManifest, ZipMetadata,
+                      content_hits,
+                      alias_problem, decode_excerpt, inspect_zip_stream, iso_primary_descriptor, iso_root_names,
+                      name_of, norm_path, parent, path_key, reg_key,
                       registry_value, shortcut_target_bytes, split_command)
 
 DEFAULT_PROFILE = {
@@ -55,6 +62,7 @@ class _Node:
     kind: str
     content: bytes = b""
     pe: PeInfo | None = None
+    msi: MsiMetadata | None = None
     target: str | None = None
     identity: int = 0
 
@@ -113,11 +121,12 @@ class MemoryHost:
             elif node.kind != "dir":
                 raise HostError(f"{p} exists and is not a directory")
 
-    def add_file(self, path: str, content: bytes | str = b"", pe: PeInfo | None = None) -> None:
+    def add_file(self, path: str, content: bytes | str = b"", pe: PeInfo | None = None,
+                 *, msi: MsiMetadata | None = None) -> None:
         path = norm_path(path)
         self.add_dir(parent(path))
         data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
-        self._nodes[path_key(path)] = _Node(path, "file", data, pe, identity=next(self._node_ids))
+        self._nodes[path_key(path)] = _Node(path, "file", data, pe, msi, identity=next(self._node_ids))
 
     def add_shortcut(self, path: str, target: str) -> None:
         """Fixture shortcut with an explicit target; real .lnk bytes can also be supplied via add_file."""
@@ -331,6 +340,18 @@ class MemoryHost:
                 raise HostError(f"path crosses a junction: {cur}")
         return p
 
+    def file_stamp(self, path: str) -> FileStamp | None:
+        try:
+            p = norm_path(path)
+            if parent(p) != p:
+                self._v3_plain_path(parent(p))
+        except (HostError, ValueError):
+            return None
+        node = self._nodes.get(path_key(p))
+        if node is None or node.kind != "file":
+            return None
+        return FileStamp(p, len(node.content), (0, node.identity), node.identity, node.identity)
+
     def path_snapshot(self, path: str, *, deep: bool = False) -> PathSnapshot | None:
         p = norm_path(path)
         # Report a final junction as unsafe evidence; refuse paths *through* one.
@@ -373,9 +394,19 @@ class MemoryHost:
         return PathSnapshot(p, "dir", 0, identity, node.identity, node.identity, digest.hexdigest(), True, count)
 
     def read_file_excerpt(self, path: str, *, offset: int = 0, limit: int = 4096,
-                          expected: PathSnapshot | None = None) -> FileExcerpt:
+                          expected: PathSnapshot | FileStamp | None = None) -> FileExcerpt:
         if not 0 <= offset or not 1 <= limit <= 16384:
             raise ValueError("excerpt offset or limit is invalid")
+        if isinstance(expected, FileStamp):
+            before = self.file_stamp(path)
+            if before is None or before != expected:
+                raise HostError("file is absent or changed")
+            data = self._nodes[path_key(before.path)].content[offset:offset + limit]
+            if self.file_stamp(path) != before:
+                raise HostError("file changed during excerpt")
+            encoding, value = decode_excerpt(data)
+            return FileExcerpt(before.path, offset, len(data), encoding, value,
+                               hashlib.sha256(data).hexdigest())
         before = self.path_snapshot(path)
         if before is None or before.kind != "file" or (expected is not None and before != expected):
             raise HostError("file is absent or changed")
@@ -387,12 +418,12 @@ class MemoryHost:
                             max_hits: int = 12) -> list[ContentHit]:
         if not 1 <= max_bytes <= 2_097_152:
             raise ValueError("content search exceeds 2 MiB")
-        before = self.path_snapshot(path)
-        if before is None or before.kind != "file":
+        before = self.file_stamp(path)
+        if before is None:
             raise HostError("not a plain file")
         data = self._nodes[path_key(before.path)].content[:max_bytes]
         hits = content_hits(data, terms, max_hits=max_hits)
-        if self.path_snapshot(path) != before:
+        if self.file_stamp(path) != before:
             raise HostError("file changed during content search")
         return hits
 
@@ -417,9 +448,77 @@ class MemoryHost:
         manifest = inspect_zip_stream(io.BytesIO(node.content), before.path, len(node.content), before.digest or "")
         return replace(manifest, snapshot=before) if manifest is not None and self.path_snapshot(path) == before else None
 
+    def inspect_zip_metadata(self, path: str) -> ZipMetadata | None:
+        stamp = self.file_stamp(path)
+        if (stamp is None or not stamp.path.lower().endswith(".zip") or
+                stamp.size > MAX_ZIP_METADATA_IMAGE_BYTES):
+            return None
+        node = self._nodes.get(path_key(stamp.path))
+        if node is None or node.kind != "file":
+            return None
+        manifest = inspect_zip_stream(io.BytesIO(node.content), stamp.path, stamp.size, "",
+                                      max_archive_bytes=MAX_ZIP_METADATA_IMAGE_BYTES,
+                                      deadline=time.monotonic() + MAX_ZIP_METADATA_SECONDS)
+        if manifest is None or self.file_stamp(path) != stamp:
+            return None
+        return ZipMetadata(stamp.path, stamp.size, manifest.entries, manifest.total_size)
+
+    def inspect_iso(self, path: str) -> IsoMetadata | None:
+        p = norm_path(path)
+        if not p.lower().endswith((".iso", ".img")):
+            return None
+        try:
+            self._v3_plain_path(parent(p))
+        except HostError:
+            return None
+        key = path_key(p)
+        node = self._nodes.get(key)
+        if node is None or node.kind != "file":
+            return None
+        size = len(node.content)
+        if size < (ISO_DESCRIPTOR_START + 1) * ISO_SECTOR_SIZE or size > ISO_MAX_IMAGE_BYTES:
+            return None
+        identity = node.identity
+        start = ISO_DESCRIPTOR_START * ISO_SECTOR_SIZE
+        primary = iso_primary_descriptor(node.content[start:start + ISO_MAX_DESCRIPTORS * ISO_SECTOR_SIZE])
+        if primary is None:
+            return None
+        volume, application, root_extent, root_size = primary
+        root_offset = root_extent * ISO_SECTOR_SIZE
+        read_size = min(root_size, ISO_SECTOR_SIZE)
+        if root_offset + read_size > size:
+            return None
+        names = iso_root_names(node.content[root_offset:root_offset + read_size])
+        if self._nodes.get(key) is not node or node.identity != identity:
+            return None
+        return IsoMetadata(p, size, volume, application, names)
+
+    def inspect_msi(self, path: str) -> MsiMetadata | None:
+        p = norm_path(path)
+        if not p.lower().endswith(".msi"):
+            return None
+        try:
+            self._v3_plain_path(parent(p))
+        except HostError:
+            return None
+        node = self._nodes.get(path_key(p))
+        if node is None or node.kind != "file" or node.msi is None:
+            return None
+        size = len(node.content)
+        if size < 512 or size > MSI_MAX_IMAGE_BYTES or not node.content.startswith(MSI_CFB_SIGNATURE):
+            return None
+        metadata = node.msi
+        if path_key(metadata.path) != path_key(p) or metadata.size != size or not metadata.product_name:
+            return None
+        return metadata
+
     def _zip_member(self, path: str, member_name: str, expected: ZipManifest | None):
-        manifest = self.inspect_zip(path)
-        if manifest is None or (expected is not None and manifest != expected):
+        if expected is not None:
+            manifest = expected if expected.snapshot is not None and \
+                self.path_snapshot(path) == expected.snapshot else None
+        else:
+            manifest = self.inspect_zip(path)
+        if manifest is None:
             return None
         entry = next((e for e in manifest.entries if e.name == member_name and not e.is_dir), None)
         if entry is None or entry.size > MAX_ZIP_MEMBER_BYTES:
@@ -452,11 +551,12 @@ class MemoryHost:
         _, content = item
         digest = hashlib.sha256()
         total = 0
+        deadline = time.monotonic() + MAX_ZIP_HASH_SECONDS
         try:
             with zipfile.ZipFile(io.BytesIO(content)) as archive, archive.open(member_name) as member:
                 for chunk in iter(lambda: member.read(1 << 20), b""):
                     total += len(chunk)
-                    if total > MAX_ZIP_MEMBER_BYTES:
+                    if total > MAX_ZIP_MEMBER_BYTES or time.monotonic() >= deadline:
                         return None
                     digest.update(chunk)
         except (OSError, ValueError, EOFError, zipfile.BadZipFile):
@@ -591,22 +691,32 @@ class MemoryHost:
         self._recovery[rid] = ["value", reg_key(key), backup, kind]
         return MoveRecord(f"{reg_key(key)}\\{name}", rid)
 
-    def run_uninstaller(self, command: str, timeout_s: int) -> UninstallerResult:
+    def run_uninstaller(self, command: str, timeout_s: int, *, on_event=None,
+                        target_removed=None) -> UninstallerResult:
         self.operations.append({"op": "run", "command": command})
+
+        def finished(exit_code: int) -> UninstallerResult:
+            if on_event is not None:
+                on_event("uninstaller_started", elapsed_s=0.0)
+                on_event("uninstaller_job_empty", active_processes=0, elapsed_s=0.0)
+            return UninstallerResult(exit_code, total_processes=1)
+
         behaviour = self._by_command.get(_command_key(command))
         if behaviour is None:
             if MSI_COMMAND.match(command):
-                return UninstallerResult(1605)   # Windows Installer: unknown product
+                return finished(1605)   # Windows Installer: unknown product
             try:
                 exe = norm_path(split_command(command)[0] or "")   # the same parser the gate uses
             except ValueError:
-                return UninstallerResult(2)
+                return UninstallerResult(2, started=False)
             node = self._node(exe, final=True)
             if node is None or node.kind != "file":
-                return UninstallerResult(2)
+                return UninstallerResult(2, started=False)
             behaviour = self._by_exe.get(path_key(exe))
             if behaviour is None:
-                return UninstallerResult(2)
+                return finished(2)
+        if on_event is not None:
+            on_event("uninstaller_started", elapsed_s=0.0)
         for path in behaviour.removes:
             real = self._resolve(path, final=False)
             if path_key(real) in self._nodes:
@@ -620,7 +730,9 @@ class MemoryHost:
             for k in [k for k in self._registry_types if k[0] == "64" and
                       (k[1] == low or k[1].startswith(low + "\\"))]:
                 del self._registry_types[k]
-        return UninstallerResult(behaviour.exit_code)
+        if on_event is not None:
+            on_event("uninstaller_job_empty", active_processes=0, elapsed_s=0.0)
+        return UninstallerResult(behaviour.exit_code, total_processes=1)
 
     def restore(self, record: MoveRecord) -> None:
         entry = self._recovery.get(record.recovery_id)

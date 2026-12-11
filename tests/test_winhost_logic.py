@@ -3,7 +3,7 @@
 What this covers: record enumeration across hives and views, value expansion, known-folder assembly, the recovery
 journal, move/restore of files and folders, registry value delete/restore for four value types, restore_job order,
 uninstaller hand-off. What it cannot cover: the Windows API calls themselves (ctypes signatures, version resources,
-Authenticode, junction attributes). Those are checked on Windows by scripts/win_verify.py.
+Authenticode, junction attributes). Current v3 Windows behavior is checked by scripts/win_verify_v3.py.
 """
 import base64
 import ctypes
@@ -408,6 +408,15 @@ class WinHostLogic(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "cannot inspect directory entry"):
                 self.host.list_dir(str(self.root))
 
+    def test_list_dir_refuses_to_materialize_more_than_its_entry_limit(self):
+        folder = self.root / "many"
+        folder.mkdir()
+        for index in range(3):
+            (folder / f"item-{index}").write_bytes(b"x")
+        with mock.patch.object(self.wh, "MAX_DIRECTORY_ENTRIES", 2):
+            with self.assertRaisesRegex(OSError, "directory entry limit exceeded"):
+                self.host.list_dir(str(folder))
+
     # ---------------------------------------------------------------- patched Windows calls
     def test_known_folders_add_original_desktop_when_redirected(self):
         profile = self.root / "Users" / "u"
@@ -453,46 +462,68 @@ class WinHostLogic(unittest.TestCase):
 
         def run_vendor(argv, **kw):
             seen["argv"], seen["cwd"], seen["timeout"] = argv, kw["cwd"], kw["timeout"]
-            return types.SimpleNamespace(exit_code=19, state="completed")
+            seen["target_removed"] = kw["target_removed"]
+            kw["on_event"]("uninstaller_started", pid=17, elapsed_s=0.0)
+            return types.SimpleNamespace(exit_code=19, state="completed", total_processes=1,
+                                         active_processes=0)
 
         app = self.root / "apps" / "Demo App"
         app.mkdir(parents=True)
         (app / "setup.exe").write_bytes(b"MZ")
         exe = str(app / "setup.exe")
         split_args = lambda c: tuple(c.split())   # stands in for CommandLineToArgvW, used for the arguments only
-        with mock.patch.object(self.wh, "_split_command", split_args), mock.patch.object(self.wh, "run_vendor", run_vendor):
-            self.assertEqual(self.host.run_uninstaller(f'"{exe}" --uninstall --system-level', 600).exit_code, 19)
+        target_check = lambda: False
+        with mock.patch.object(self.wh, "_system_directory", return_value="/win/System32"), \
+                mock.patch.object(self.wh, "_split_command", split_args), \
+                mock.patch.object(self.wh, "run_vendor", run_vendor):
+            events = []
+            result = self.host.run_uninstaller(f'"{exe}" --uninstall --system-level', 600,
+                                               on_event=lambda event, **fields: events.append((event, fields)),
+                                               target_removed=target_check)
+            self.assertEqual(result.exit_code, 19)
+            self.assertTrue(result.started)
+            self.assertEqual(result.active_processes, 0)
+            self.assertEqual(events, [("uninstaller_started", {"pid": 17, "elapsed_s": 0.0})])
+            self.assertIs(seen["target_removed"], target_check)
             self.assertEqual(seen["argv"], (exe, "--uninstall", "--system-level"))
-            self.assertEqual(str(seen["cwd"]), str(app))
+            self.assertEqual(str(seen["cwd"]), str(Path("/win/System32")))
             # An unquoted path with a space starts the file the gate checked, not `...\\Demo`.
             (self.root / "apps" / "Demo").write_bytes(b"MZ planted")
             self.host.run_uninstaller(f"{exe} /S", 600)
             self.assertEqual(seen["argv"], (exe, "/S"))
             # Windows Installer removal always uses the system's msiexec, whatever path the record wrote.
-            with mock.patch.object(self.wh, "_system_directory", return_value="/win/System32"):
-                for written in ("MsiExec.exe", r"D:\Windows\System32\msiexec.exe"):
-                    self.host.run_uninstaller(written + " /X{11111111-2222-3333-4444-555555555555}", 600)
-                    self.assertEqual(seen["argv"], ("/win/System32\\msiexec.exe",
-                                                    "/X{11111111-2222-3333-4444-555555555555}"))
+            for written in ("MsiExec.exe", r"D:\Windows\System32\msiexec.exe"):
+                self.host.run_uninstaller(written + " /X{11111111-2222-3333-4444-555555555555}", 600)
+                self.assertEqual(seen["argv"], ("/win/System32\\msiexec.exe",
+                                                "/X{11111111-2222-3333-4444-555555555555}"))
             with self.assertRaises(OSError):
                 self.host.run_uninstaller(f'"{app / "missing.exe"}" /S', 600)
             with self.assertRaises(OSError):
                 self.host.run_uninstaller("no-program-here /S", 600)
-        with mock.patch.object(self.wh, "_split_command", split_args), \
+        with mock.patch.object(self.wh, "_system_directory", return_value="/win/System32"), \
+                mock.patch.object(self.wh, "_split_command", split_args), \
                 mock.patch.object(self.wh, "run_vendor", lambda argv, **kw: types.SimpleNamespace(exit_code=None,
-                                                                                                state="timed_out")):
+                                                                                                state="timed_out",
+                                                                                                total_processes=2,
+                                                                                                active_processes=1)):
             result = self.host.run_uninstaller(f'"{exe}"', 1)
             self.assertIsNone(result.exit_code)
             self.assertEqual(result.state, "timed_out")
+            self.assertTrue(result.started)
+            self.assertEqual(result.active_processes, 1)
 
     def test_uninstaller_launcher_zero_does_not_hide_incomplete_vendor_run(self):
         exe = self.root / "apps" / "setup.exe"
         exe.parent.mkdir()
         exe.write_bytes(b"MZ")
         for state in ("timed_out", "cancelled", "monitor_failed"):
-            with self.subTest(state=state), mock.patch.object(self.wh, "_split_command", lambda c: ("x",)), \
+            with self.subTest(state=state), \
+                    mock.patch.object(self.wh, "_system_directory", return_value="/win/System32"), \
+                    mock.patch.object(self.wh, "_split_command", lambda c: ("x",)), \
                     mock.patch.object(self.wh, "run_vendor", return_value=types.SimpleNamespace(exit_code=0,
-                                                                                                   state=state)):
+                                                                                                   state=state,
+                                                                                                   total_processes=2,
+                                                                                                   active_processes=1)):
                 result = self.host.run_uninstaller(f'"{exe}"', 1)
                 self.assertEqual(result.exit_code, 0)
                 self.assertEqual(result.state, state)
@@ -1096,6 +1127,171 @@ class WinHostLogic(unittest.TestCase):
         self.assertIn("X509Chain]::new($true)", script)
         self.assertIn("IgnoreNotTimeValid", script)
         self.assertNotIn("New-Object", script, "a cmdlet from a module that is loaded by search path")
+
+    def test_permanent_delete_stops_when_tree_grows_after_review(self):
+        folder = self.root / "appdata" / "Product"
+        folder.mkdir(parents=True)
+        original = folder / "owned.bin"
+        original.write_bytes(b"owned")
+        expected = self.host.path_snapshot(str(folder), deep=True)
+        self.assertEqual(expected.entry_count, 2)
+        snapshot = self.host.path_snapshot
+        calls = []
+        injected = False
+
+        def grow_after_first_check(path, *, deep=False, _deadline=None):
+            nonlocal injected
+            calls.append((path, deep))
+            result = snapshot(path, deep=deep, _deadline=_deadline)
+            if path == str(folder) and not deep and not injected:
+                injected = True
+                for index in range(50):
+                    (folder / f"new-{index:03}.bin").write_bytes(b"new")
+            return result
+
+        with mock.patch.object(self.host, "path_snapshot", side_effect=grow_after_first_check):
+            with self.assertRaisesRegex(OSError, "grew beyond reviewed snapshot"):
+                self.host.delete_path_permanent(str(folder), expected)
+        self.assertTrue(original.is_file())
+        self.assertEqual(len(list(folder.iterdir())), 51)
+        # The second traversal rejects the extra entries before hashing or
+        # retaining the attacker's full tree in memory.
+        self.assertLessEqual(len(calls), expected.entry_count)
+
+    def test_v3_snapshot_rejects_large_file_before_hashing(self):
+        target = self.root / "oversized.bin"
+        with target.open("wb") as stream:
+            stream.truncate(self.wh.V3_SNAPSHOT_MAX_BYTES + 1)
+        with mock.patch("builtins.open", side_effect=AssertionError("must not read oversized file")):
+            with self.assertRaisesRegex(OSError, "exceeds 512 MiB"):
+                self.host.path_snapshot(str(target))
+        self.assertTrue(target.is_file())
+
+    def test_v3_delete_fails_closed_when_hash_stream_exceeds_time_limit(self):
+        folder = self.root / "appdata" / "Product"
+        folder.mkdir(parents=True)
+        target = folder / "cache.bin"
+        target.write_bytes(b"x" * (2 * 1024 * 1024))
+        expected = self.host.path_snapshot(str(folder), deep=True)
+        real_open = open
+        clock = {"now": 0.0}
+
+        class SlowReader:
+            def __init__(self, stream):
+                self.stream = stream
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.stream.close()
+
+            def fileno(self):
+                return self.stream.fileno()
+
+            def read(self, size):
+                data = self.stream.read(size)
+                if data:
+                    clock["now"] += 31.0
+                return data
+
+        def slow_open(path, mode="r", *args, **kwargs):
+            stream = real_open(path, mode, *args, **kwargs)
+            return SlowReader(stream) if str(path) == str(target) and mode == "rb" else stream
+
+        with mock.patch.object(self.wh.time, "monotonic", side_effect=lambda: clock["now"]), \
+                mock.patch("builtins.open", side_effect=slow_open):
+            with self.assertRaisesRegex(OSError, "snapshot time limit exceeded"):
+                self.host.delete_path_permanent(str(folder), expected)
+        self.assertTrue(target.is_file())
+        self.assertTrue(folder.is_dir())
+
+    def test_permanent_delete_uses_one_tree_hash_pass_and_leaf_rechecks(self):
+        folder = self.root / "appdata" / "Product"
+        folder.mkdir(parents=True)
+        files = [folder / f"cache-{i}.bin" for i in range(4)]
+        for target in files:
+            target.write_bytes(b"cache" * 4096)
+        expected = self.host.path_snapshot(str(folder), deep=True)
+        digest = self.host._v3_file_digest
+        reads = []
+
+        def count_reads(path, before, *, deadline):
+            reads.append(path)
+            return digest(path, before, deadline=deadline)
+
+        with mock.patch.object(self.host, "_v3_file_digest", side_effect=count_reads):
+            self.host.delete_path_permanent(str(folder), expected)
+        self.assertFalse(folder.exists())
+        self.assertEqual(len(reads), 2 * len(files))
+        for target in files:
+            self.assertEqual(reads.count(str(target)), 2)
+
+    def test_permanent_delete_rejects_content_changed_during_tree_check(self):
+        folder = self.root / "appdata" / "Product"
+        folder.mkdir(parents=True)
+        target = folder / "cache.bin"
+        target.write_bytes(b"owned")
+        expected = self.host.path_snapshot(str(folder), deep=True)
+        snapshot = self.host.path_snapshot
+        changed = False
+
+        def change_after_root_check(path, *, deep=False, _deadline=None):
+            nonlocal changed
+            result = snapshot(path, deep=deep, _deadline=_deadline)
+            if path == str(folder) and not changed:
+                changed = True
+                target.write_bytes(b"other")
+            return result
+
+        with mock.patch.object(self.host, "path_snapshot", side_effect=change_after_root_check):
+            with self.assertRaisesRegex(OSError, "directory changed before deletion"):
+                self.host.delete_path_permanent(str(folder), expected)
+        self.assertEqual(target.read_bytes(), b"other")
+
+    def test_permanent_delete_rechecks_leaf_changed_after_tree_check(self):
+        folder = self.root / "appdata" / "Product"
+        folder.mkdir(parents=True)
+        target = folder / "cache.bin"
+        target.write_bytes(b"owned")
+        expected = self.host.path_snapshot(str(folder), deep=True)
+        snapshot = self.host.path_snapshot
+        changed = False
+
+        def change_after_leaf_capture(path, *, deep=False, _deadline=None):
+            nonlocal changed
+            result = snapshot(path, deep=deep, _deadline=_deadline)
+            if path == str(target) and not changed:
+                changed = True
+                target.write_bytes(b"other")
+            return result
+
+        with mock.patch.object(self.host, "path_snapshot", side_effect=change_after_leaf_capture):
+            with self.assertRaisesRegex(OSError, "file changed during deletion"):
+                self.host.delete_path_permanent(str(folder), expected)
+        self.assertEqual(target.read_bytes(), b"other")
+
+    def test_permanent_delete_rechecks_nested_folder_after_first_enumeration(self):
+        folder = self.root / "appdata" / "Product"
+        nested = folder / "Cache"
+        nested.mkdir(parents=True)
+        target = nested / "owned.bin"
+        target.write_bytes(b"owned")
+        expected = self.host.path_snapshot(str(folder), deep=True)
+        snapshot = self.host.path_snapshot
+        added = nested / "late.bin"
+
+        def add_after_leaf_capture(path, *, deep=False, _deadline=None):
+            result = snapshot(path, deep=deep, _deadline=_deadline)
+            if path == str(target) and not added.exists():
+                added.write_bytes(b"late")
+            return result
+
+        with mock.patch.object(self.host, "path_snapshot", side_effect=add_after_leaf_capture):
+            with self.assertRaisesRegex(OSError, "directory changed before deletion"):
+                self.host.delete_path_permanent(str(folder), expected)
+        self.assertTrue(target.is_file())
+        self.assertTrue(added.is_file())
 
 
 if __name__ == "__main__":

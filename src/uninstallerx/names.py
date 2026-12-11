@@ -105,6 +105,68 @@ def related(entry_name: str, names: set[str]) -> bool:
     return False
 
 
+# A distribution image may name the product and then add only packaging, version or platform details.  These
+# suffixes are deliberately narrow: a file that merely discusses the product (a review, tutorial or backup) must
+# not become deletion evidence just because its name starts with the product's name.
+_DISTRIBUTION_EXTENSION = re.compile(
+    r"(?i)\.(?:iso|img|dmg|vhd|vhdx|wim|esd|zip|7z|rar|exe|msi|msix|msixbundle|appx|appxbundle|cab)$")
+_DISTRIBUTION_WORDS = tuple(sorted((
+    "setup", "installer", "installation", "install", "portable", "bundle", "package", "media", "disc",
+    "disk", "image", "offline", "windows", "win64", "win32", "x8664", "x64", "x86", "aarch64", "arm64",
+    "amd64", "i386", "i686", "64bit", "32bit", "release",
+), key=len, reverse=True))
+_DISTRIBUTION_NUMBER_PREFIXES = ("version", "build", "ver", "v", "")
+_DISTRIBUTION_SEPARATORS = frozenset("._-()+[] ")
+
+
+def _distribution_suffix(suffix: str) -> bool:
+    """Bounded suffix segmentation; numeric runs may precede an architecture such as ``64bit``."""
+    reachable = bytearray(len(suffix) + 1)
+    reachable[0] = 1
+    for i in range(len(suffix)):
+        if not reachable[i]:
+            continue
+        for word in _DISTRIBUTION_WORDS:
+            if suffix.startswith(word, i):
+                reachable[i + len(word)] = 1
+        for prefix in _DISTRIBUTION_NUMBER_PREFIXES:
+            if not suffix.startswith(prefix, i):
+                continue
+            j = i + len(prefix)
+            while j < len(suffix) and "0" <= suffix[j] <= "9":
+                j += 1
+                reachable[j] = 1
+    return bool(reachable[-1])
+
+
+def distribution_name_match(text: str, names: set[str]) -> bool:
+    """Whether a media basename or volume label names one of the given app aliases.
+
+    Versions, installer words and platform suffixes may follow the alias.  The input is a basename or label, not a
+    path; an unrelated trailing word is never discarded.  This is name evidence only, not proof that a file is safe
+    to delete.
+    """
+    if not isinstance(text, str) or not 0 < len(text) <= 255 or UNSAFE.search(text):
+        return False
+    title = unicodedata.normalize("NFKC", text).strip()
+    if not title or UNSAFE.search(title) or any(
+        not (ch.isalnum() or ch in _DISTRIBUTION_SEPARATORS) for ch in title
+    ):
+        return False
+    stem = _DISTRIBUTION_EXTENSION.sub("", title)
+    candidate = re.sub(r"[\W_]+", "", stem.casefold())
+    for name in names:
+        if not isinstance(name, str) or UNSAFE.search(name):
+            continue
+        alias = compact(name)
+        if len(alias) < 4 or not candidate.startswith(alias):
+            continue
+        suffix = candidate[len(alias):]
+        if _distribution_suffix(suffix):
+            return True
+    return False
+
+
 # Company-form words that publishers append but folder and key names usually drop (`Google LLC` -> `Google`).
 LEGAL_FORMS = {"llc", "inc", "incorporated", "corp", "corporation", "ltd", "limited", "co", "company", "gmbh", "ag",
                "plc", "pty", "srl", "sro", "bv", "kk", "ab", "sa"}

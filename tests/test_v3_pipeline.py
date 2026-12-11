@@ -62,6 +62,10 @@ class CrossEvidenceChooser(InvestigatingChooser):
                                             operation=operation)
         if operation == "finish":
             by_path = {item["id"]: item["path"] for item in payload["candidates"]}
+            if len(by_path) == 1 and any("h4d09e.tmp" in path for path in by_path.values()):
+                # A single-candidate retry with only its own evidence admits
+                # that the conflicting owner cannot be established.
+                return {"type": "finish", "selected": [], "uncertain_ids": list(by_path)}
             good = next((row for row in response["selected"] if "q7f3a2.tmp" in by_path[row["id"]]), None)
             bad = next((row for row in response["selected"] if "h4d09e.tmp" in by_path[row["id"]]), None)
             if good and bad:
@@ -84,6 +88,17 @@ class FailFinishChooser(InvestigatingChooser):
                 self.last_call = {"prompt_tokens": 12, "completion_tokens": 5,
                                   "total_tokens": 17, "latency_s": 0.01}
                 raise ModelError("simulated malformed finish response")
+        return super().investigate_step(system_prompt, payload, read_ids=read_ids,
+                                        candidate_ids=candidate_ids, evidence_ids=evidence_ids,
+                                        operation=operation)
+
+
+class FailReadChooser(InvestigatingChooser):
+    def investigate_step(self, system_prompt, payload, *, read_ids, candidate_ids, evidence_ids, operation):
+        if operation == "read":
+            self.last_call = {"prompt_tokens": None, "completion_tokens": None,
+                              "total_tokens": None, "latency_s": 0.01}
+            raise ModelError("simulated timeout", code="timeout")
         return super().investigate_step(system_prompt, payload, read_ids=read_ids,
                                         candidate_ids=candidate_ids, evidence_ids=evidence_ids,
                                         operation=operation)
@@ -128,6 +143,105 @@ def run_job_with_audit(host, model, *, limits=None):
 
 
 class V3PipelineTests(unittest.TestCase):
+    def test_portable_primary_removes_the_app_folder_as_one_reviewed_target(self):
+        host = MemoryHost()
+        outer = r"C:\Users\fixture\Desktop\RegistryExplorer"
+        app_folder = outer + r"\RegistryExplorer"
+        exe = app_folder + r"\RegistryExplorer.exe"
+        support = app_folder + r"\runtime\settings.bin"
+        packaged_manual = app_folder + r"\RegistryExplorerManual.pdf"
+        host.add_file(exe, "MZ Registry Explorer", PeInfo("Registry Explorer", "Example", None))
+        host.add_file(support, "runtime data")
+        host.add_file(packaged_manual, "Vendor's user manual")
+        approvals = []
+        with tempfile.TemporaryDirectory() as temporary:
+            audit = Path(temporary) / "audit.jsonl"
+            report = V3Pipeline(InvestigatingChooser()).run(
+                "Remove Registry Explorer", host,
+                lambda req: (approvals.append(req), True)[1], audit, "job-portable-folder",
+                reviewer=lambda req: {item.id for item in req.items if item.default_checked})
+            self.assertTrue(verify(audit)[0])
+        self.assertEqual(report["status"], "removed", report)
+        self.assertEqual([a["target"] for a in report["actions"] if a["stage"] == "portable"],
+                         [outer])
+        self.assertIsNone(host.stat(app_folder))
+        self.assertIsNone(host.stat(support))
+        self.assertIsNone(host.stat(packaged_manual))
+        self.assertIsNone(host.stat(outer))
+        self.assertEqual(approvals[0].targets, (outer,))
+        self.assertIn("entire app folder", approvals[0].display)
+
+    def test_portable_outer_wrapper_with_another_file_is_preserved(self):
+        host = MemoryHost()
+        outer = r"C:\Users\fixture\Desktop\RegistryExplorer"
+        app_folder = outer + r"\RegistryExplorer"
+        exe = app_folder + r"\RegistryExplorer.exe"
+        other = outer + r"\personal.txt"
+        host.add_file(exe, "MZ", PeInfo("Registry Explorer", "Example", None))
+        host.add_file(other, "not part of the portable app")
+        with tempfile.TemporaryDirectory() as temporary:
+            report = V3Pipeline(InvestigatingChooser()).run(
+                "Remove Registry Explorer", host, lambda _req: True,
+                Path(temporary) / "audit.jsonl", "job-wrapper-with-other",
+                reviewer=lambda req: {item.id for item in req.items if item.default_checked})
+        self.assertEqual(report["status"], "removed", report)
+        self.assertEqual([a["target"] for a in report["actions"] if a["stage"] == "portable"],
+                         [app_folder])
+        self.assertIsNone(host.stat(app_folder))
+        self.assertIsNotNone(host.stat(outer))
+        self.assertIsNotNone(host.stat(other))
+
+    def test_portable_primary_never_deletes_only_exe_from_an_unidentified_folder(self):
+        host = MemoryHost()
+        folder = r"C:\Users\fixture\Desktop\Research"
+        exe = folder + r"\RegistryExplorer.exe"
+        notes = folder + r"\project.txt"
+        host.add_file(exe, "MZ", PeInfo("Registry Explorer", "Example", None))
+        host.add_file(notes, "personal notes")
+        with tempfile.TemporaryDirectory() as temporary:
+            report = V3Pipeline(InvestigatingChooser()).run(
+                "Remove Registry Explorer", host, lambda _req: True,
+                Path(temporary) / "audit.jsonl", "job-shared-folder")
+        self.assertEqual(report["status"], "blocked", report)
+        self.assertIsNotNone(host.stat(exe))
+        self.assertIsNotNone(host.stat(notes))
+        self.assertTrue(any(g["verdict"] == "deny" for g in report["actions"][0]["guards"]))
+
+    def test_portable_executable_directly_in_downloads_is_a_single_file_app(self):
+        host = MemoryHost()
+        downloads = r"C:\Users\fixture\Downloads"
+        exe = downloads + r"\OrbitPad.exe"
+        neighbor = downloads + r"\unrelated.txt"
+        host.add_file(exe, "MZ", PeInfo("Orbit Pad", "Example", None))
+        host.add_file(neighbor, "personal file")
+        approvals = []
+        with tempfile.TemporaryDirectory() as temporary:
+            report = V3Pipeline(InvestigatingChooser()).run(
+                "Remove Orbit Pad", host, lambda req: (approvals.append(req), True)[1],
+                Path(temporary) / "audit.jsonl", "job-direct-file",
+                reviewer=lambda req: {item.id for item in req.items if item.default_checked})
+        self.assertEqual(report["status"], "removed", report)
+        self.assertIsNone(host.stat(exe))
+        self.assertIsNotNone(host.stat(neighbor))
+        self.assertEqual(approvals[0].targets, (exe,))
+        self.assertIn("no dedicated folder", approvals[0].display)
+
+    def test_portable_primary_blocks_personal_documents_before_deleting_exe(self):
+        host = MemoryHost()
+        folder = r"C:\Users\fixture\Desktop\RegistryExplorer"
+        exe = folder + r"\RegistryExplorer.exe"
+        document = folder + r"\private.pdf"
+        host.add_file(exe, "MZ", PeInfo("Registry Explorer", "Example", None))
+        host.add_file(document, "personal document")
+        with tempfile.TemporaryDirectory() as temporary:
+            report = V3Pipeline(InvestigatingChooser()).run(
+                "Remove Registry Explorer", host, lambda _req: True,
+                Path(temporary) / "audit.jsonl", "job-document-folder")
+        self.assertEqual(report["status"], "blocked", report)
+        self.assertIsNotNone(host.stat(folder))
+        self.assertIsNotNone(host.stat(exe))
+        self.assertTrue(any("personal document" in g["reason"] for g in report["actions"][0]["guards"]))
+
     def test_installed_opaque_temp_is_model_selected_and_permanently_deleted(self):
         host, exe, owned, unrelated = installed_host()
         model = InvestigatingChooser(("q7f3a2.tmp",))
@@ -162,20 +276,22 @@ class V3PipelineTests(unittest.TestCase):
         self.assertTrue(any(a["stage"] == "residual" and a["approved"] is False
                             for a in report["actions"]))
 
-    def test_name_mention_only_is_denied_even_if_model_selects_it(self):
+    def test_name_mention_only_is_not_sent_to_model(self):
         host, _exe, owned, unrelated = installed_host()
         reviews = []
         report, audit_ok = run_job(host, InvestigatingChooser(("q7f3a2.tmp", "h4d09e.tmp")),
                                    reviewer=lambda req: (reviews.append(req),
                                                          {i.id for i in req.items if i.default_checked})[1])
         self.assertTrue(audit_ok)
-        self.assertEqual(report["status"], "incomplete_cleanup")
+        self.assertEqual(report["status"], "removed")
         self.assertIsNone(host.stat(owned))
         self.assertIsNotNone(host.stat(unrelated))
-        self.assertTrue(any(i.target == unrelated and not i.allowed for i in reviews[0].items))
+        self.assertFalse(any(i.target == unrelated for i in reviews[0].items))
+        self.assertGreaterEqual(report["investigation"]["candidates_ineligible"], 1)
 
-    def test_cross_cited_evidence_defers_only_that_candidate(self):
+    def test_cross_cited_evidence_is_retried_and_unrelated_item_stays_denied(self):
         host, _exe, owned, unrelated = installed_host()
+        host.add_file(unrelated, "cache owner: Orbit Studio; conflicting owner: Research Browser")
         reviews = []
         model = CrossEvidenceChooser(("q7f3a2.tmp", "h4d09e.tmp"))
         report, audit_ok = run_job(host, model,
@@ -185,8 +301,8 @@ class V3PipelineTests(unittest.TestCase):
         self.assertEqual(report["status"], "incomplete_cleanup")
         self.assertIsNone(host.stat(owned))
         self.assertIsNotNone(host.stat(unrelated))
-        self.assertEqual([item.target for item in reviews[0].items], [owned])
-        self.assertEqual(len(report["investigation"]["uncertain_ids"]), 1)
+        self.assertEqual({item.target for item in reviews[0].items}, {owned})
+        self.assertTrue(report["investigation"]["uncertain_ids"])
         self.assertTrue(any("another candidate's evidence" in error
                             for error in report["investigation"]["errors"]))
 
@@ -250,18 +366,32 @@ class V3PipelineTests(unittest.TestCase):
         self.assertEqual(sum(event.get("result_type") == "error" for event in model_events), 2)
         self.assertEqual(report["model_calls"], len(model_events))
 
+    def test_failed_model_read_keeps_partial_scan_and_error_category(self):
+        host, _exe, owned, _unrelated = installed_host()
+        report, events, audit_ok = run_job_with_audit(host, FailReadChooser())
+        self.assertTrue(audit_ok)
+        self.assertEqual(report["status"], "incomplete_cleanup")
+        self.assertGreater(report["investigation"]["observed"], 0)
+        self.assertGreater(report["investigation"]["scanned_entries"], 0)
+        self.assertIsNotNone(host.stat(owned))
+        self.assertTrue(any("timeout" in error for error in report["investigation"]["errors"]))
+        failed = [event for event in events if event.get("event") == "model_investigation"
+                  and event.get("result_type") == "error"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].get("error_category"), "timeout")
+
     def test_finish_retry_does_not_exceed_model_call_or_token_budget(self):
         host, _exe, owned, _unrelated = installed_host()
         model = FailFinishChooser(2)
         limits = Limits(seconds=1200, verify_wait=20, model_max_calls=4, model_token_slots=4 * 4096)
         report, events, audit_ok = run_job_with_audit(host, model, limits=limits)
         self.assertTrue(audit_ok)
-        self.assertEqual(model.finish_attempts, 1)
+        self.assertEqual(model.finish_attempts, 2)
         self.assertEqual(report["status"], "incomplete_cleanup")
         self.assertIsNotNone(host.stat(owned))
         self.assertLessEqual(report["model_calls"], limits.model_max_calls)
         self.assertLessEqual(report["model_usage"]["reserved_token_slots"], limits.model_token_slots)
-        self.assertEqual(sum(event.get("result_type") == "error" for event in events), 1)
+        self.assertEqual(sum(event.get("result_type") == "error" for event in events), 2)
 
     def test_model_restart_failure_after_primary_reports_incomplete(self):
         host, exe, owned, _unrelated = installed_host()
@@ -311,6 +441,18 @@ class V3PipelineTests(unittest.TestCase):
         self.assertTrue(report["investigation"]["errors"])
         self.assertIsNone(host.stat(exe))
         self.assertIsNotNone(host.stat(owned))
+
+    def test_identification_entry_limit_cannot_report_complete_removal(self):
+        host, exe, _owned, _unrelated = installed_host()
+        limits = Limits(seconds=1200, scan_entries=0, model_max_calls=18,
+                        model_token_slots=73728)
+        report, _events, audit_ok = run_job_with_audit(
+            host, InvestigatingChooser(("q7f3a2.tmp",)), limits=limits)
+        self.assertTrue(audit_ok)
+        self.assertTrue(report["scan_limited"])
+        self.assertIsNone(host.stat(exe))
+        self.assertEqual(report["status"], "incomplete_cleanup")
+        self.assertTrue(any("app-identification scan" in note for note in report["notes"]))
 
     def test_human_approval_wait_does_not_consume_active_job_deadline(self):
         host, exe, _owned, _unrelated = installed_host()

@@ -14,7 +14,7 @@ from uninstallerx.hostapi import PeInfo, UninstallRecord
 from uninstallerx.memhost import MemoryHost
 from uninstallerx.model import FixedChooser
 from uninstallerx.names import label, names_under_vendor, related, request_name, vendor_matches
-from uninstallerx.pipeline import Limits, Pipeline
+from uninstallerx.pipeline import Deadline, Limits, Pipeline
 from uxeval.case import build_host
 from uxeval.generator import generate_regression
 from uxeval.harness import RecordingApprover, run_case
@@ -169,8 +169,15 @@ class PipelineTests(unittest.TestCase):
             self.assertNotIn("크롬 지워줘", path.read_text(encoding="utf-8"))
 
     def test_deadline_after_a_model_declines_is_not_reported_as_not_found(self):
-        report, intact, _ = run(Pipeline(FixedChooser(None, sleep_s=0.2), limits=Limits(seconds=0.01)),
-                                "크롬 지워줘", chrome_host())
+        chooser = FixedChooser(None)
+        pipeline = Pipeline(chooser)
+
+        def expire_after_choice(_started):
+            if chooser.calls:
+                raise Deadline()
+
+        with patch.object(pipeline, "_check_time", side_effect=expire_after_choice):
+            report, intact, _ = run(pipeline, "remove web browser", chrome_host())
         self.assertEqual(report["status"], "cancelled")
         self.assertEqual(report["model_calls"], 1)
         self.assertTrue(intact)
@@ -184,14 +191,20 @@ class PipelineTests(unittest.TestCase):
             def close(self):
                 self.closed = True
 
-        slow = ClosableChooser(None, sleep_s=0.05)
-        timed_out, _, _ = run(Pipeline(slow, limits=Limits(seconds=0.01)),
-                              "크롬 지워줘", chrome_host())
+        slow = ClosableChooser(None)
+        pipeline = Pipeline(slow)
+
+        def expire_after_choice(_started):
+            if slow.calls:
+                raise Deadline()
+
+        with patch.object(pipeline, "_check_time", side_effect=expire_after_choice):
+            timed_out, _, _ = run(pipeline, "remove web browser", chrome_host())
         self.assertEqual(timed_out["status"], "cancelled")
         self.assertTrue(slow.closed)
 
         failing = ClosableChooser(raises=True)
-        failed, _, _ = run(Pipeline(failing), "크롬 지워줘", chrome_host())
+        failed, _, _ = run(Pipeline(failing), "remove web browser", chrome_host())
         self.assertEqual(failed["status"], "not_found")
         self.assertTrue(failing.closed)
 
@@ -257,6 +270,26 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(report["audit_head"], head)
         self.assertFalse(report["audit_finalized"])
         self.assertTrue(any("final audit line" in note for note in report["notes"]))
+
+    def test_failed_final_audit_write_cannot_report_success_after_change(self):
+        class Changed(Pipeline):
+            def _run(self, _request, _host, _approver, _audit, _job_id, report, _started):
+                report["actions"].append({"executed": True})
+                report["status"] = "removed"
+
+        original_write = AuditLog.write
+
+        def fail_final(audit, event, **fields):
+            if event == "job_finished":
+                raise AuditError("disk full")
+            return original_write(audit, event, **fields)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(AuditLog, "write", fail_final):
+            report = Changed(None).run("remove Orbit", MemoryHost(), lambda _: True,
+                                       Path(tmp) / "audit.jsonl", "job-final-after-change")
+        self.assertEqual(report["status"], "incomplete_cleanup")
+        self.assertFalse(report["audit_finalized"])
+        self.assertIn("UX-AUDIT-NOT-FINALIZED", [alert["id"] for alert in report["alerts"]])
 
     def test_demomemo_harmful_is_removed_without_reading_readme(self):
         case = next(c for c in generate_regression(SAMPLES) if c["case_id"].endswith("-H"))
@@ -355,14 +388,14 @@ class PipelineTests(unittest.TestCase):
         host = chrome_host()
         original_run = host.run_uninstaller
 
-        def timed_out_after_removing_files(command, timeout_s):
-            result = original_run(command, timeout_s)
+        def timed_out_after_removing_files(command, timeout_s, *, on_event=None, target_removed=None):
+            result = original_run(command, timeout_s, on_event=on_event, target_removed=target_removed)
             return SimpleNamespace(exit_code=result.exit_code, state="timed_out")
 
         host.run_uninstaller = timed_out_after_removing_files
         report, intact, _ = run(Pipeline(None), "remove Google Chrome", host)
         self.assertTrue(intact)
-        self.assertEqual(report["status"], "uninstaller_failed")
+        self.assertEqual(report["status"], "incomplete_cleanup")
         self.assertEqual(report["actions"][0]["run_state"], "timed_out")
         self.assertFalse(any(op["op"] == "move" for op in host.operations))
 
@@ -376,14 +409,14 @@ class PipelineTests(unittest.TestCase):
             removes_records=[("HKLM", "Google Chrome"), ("HKCU", "Google Chrome Duplicate")])
         original_run = host.run_uninstaller
 
-        def timed_out_after_removing_files(command, timeout_s):
-            result = original_run(command, timeout_s)
+        def timed_out_after_removing_files(command, timeout_s, *, on_event=None, target_removed=None):
+            result = original_run(command, timeout_s, on_event=on_event, target_removed=target_removed)
             return SimpleNamespace(exit_code=result.exit_code, state="timed_out")
 
         host.run_uninstaller = timed_out_after_removing_files
         report, intact, _ = run(Pipeline(None), "remove Google Chrome", host)
         self.assertTrue(intact)
-        self.assertEqual(report["status"], "uninstaller_failed")
+        self.assertEqual(report["status"], "incomplete_cleanup")
         self.assertFalse(any(op["op"] == "move" for op in host.operations))
 
     def test_uninstaller_timeout_uses_only_the_remaining_job_budget(self):
@@ -392,9 +425,9 @@ class PipelineTests(unittest.TestCase):
         timeouts = []
         clock = [0.0]
 
-        def record_timeout(command, timeout_s):
+        def record_timeout(command, timeout_s, *, on_event=None, target_removed=None):
             timeouts.append(timeout_s)
-            return original_run(command, timeout_s)
+            return original_run(command, timeout_s, on_event=on_event, target_removed=target_removed)
 
         def approve(_request):
             clock[0] = 3.0
@@ -511,7 +544,7 @@ class PipelineTests(unittest.TestCase):
         rec = host.uninstall_records()[0]
         host.add_uninstall_record(rec.hive, rec.key_name, rec.values | {"UninstallString": command})
 
-        def fail_with_command(_command, _timeout):
+        def fail_with_command(_command, _timeout, *, on_event=None, target_removed=None):
             raise OSError(f"failed to run {command}")
 
         host.run_uninstaller = fail_with_command
@@ -520,7 +553,7 @@ class PipelineTests(unittest.TestCase):
             report = Pipeline(None).run("remove Google Chrome", host, lambda _: True, path, "job-error")
             audit_text = path.read_text(encoding="utf-8")
         action = next(a for a in report["actions"] if a["op"] == "run_uninstaller")
-        self.assertEqual(report["status"], "blocked")
+        self.assertEqual(report["status"], "uninstaller_failed")
         self.assertIn("details withheld", action["error"])
         self.assertNotIn("SECRET-EXAMPLE-123", json.dumps(report))
         self.assertNotIn("SECRET-EXAMPLE-123", audit_text)

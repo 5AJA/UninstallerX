@@ -10,7 +10,8 @@ Behaviour the pipeline relies on, and how this module provides it:
 - This program runs with administrator rights. Helper programs are started from the system folder the Windows API
   reports, never from a path taken from the environment, and with an environment cleared of code-loading variables.
 
-Status: written 2026-11-29 without a Windows test run. Hardened 2026-12-07, also without one. Verify in a VM.
+The v2 recovery methods above remain available for legacy jobs. v3 also has permanent-delete methods; verify their
+real Windows behavior in a disposable VM.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ import binascii
 import ctypes
 import hashlib
 import json
+import multiprocessing
 import ntpath
 import os
 import re
@@ -34,10 +36,16 @@ from ctypes import wintypes
 from dataclasses import replace
 from pathlib import Path
 
-from .hostapi import (MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_MEMBER_BYTES, ContentHit, FileExcerpt, FileInfo,
-                      MoveRecord, Package, PathSnapshot, PeInfo,
-                      RegistrySnapshot, RegistryValue, UninstallRecord, UninstallerResult, ZipManifest, alias_problem,
-                      content_hits, decode_excerpt, inspect_zip_stream, is_within, looks_short, norm_path, parent,
+from .hostapi import (MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_METADATA_IMAGE_BYTES,
+                      MAX_ZIP_METADATA_SECONDS, MAX_ZIP_MEMBER_BYTES, MAX_ZIP_HASH_SECONDS,
+                      MSI_CFB_SIGNATURE, MSI_MAX_IMAGE_BYTES, MsiMetadata,
+                      ISO_SECTOR_SIZE, ISO_DESCRIPTOR_START, ISO_MAX_DESCRIPTORS, ISO_MAX_IMAGE_BYTES,
+                      ContentHit, FileExcerpt, FileInfo, FileStamp,
+                      IsoMetadata, MoveRecord, Package, PathSnapshot, PeInfo,
+                      RegistrySnapshot, RegistryValue, UninstallRecord, UninstallerResult, ZipManifest, ZipMetadata,
+                      alias_problem,
+                      content_hits, decode_excerpt, inspect_zip_stream, iso_primary_descriptor, iso_root_names,
+                      is_within, looks_short, norm_path, parent,
                       path_key, reg_key, registry_value, shortcut_target_claims_bytes,
                       split_command)
 from .names import reserved_entry
@@ -47,6 +55,11 @@ UNINSTALL = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
 HIVES = {"HKCU": winreg.HKEY_CURRENT_USER, "HKLM": winreg.HKEY_LOCAL_MACHINE}
 RECOVERY_DIR = ".uninstallerx-recovery"
 MAX_RECORDS = 5000   # installation records read; HKLM first, so records written without admin rights cannot crowd it out
+MAX_DIRECTORY_ENTRIES = 40000  # refuse an unbounded list before materializing a very large folder
+V3_SNAPSHOT_MAX_BYTES = 512 * 1024 * 1024
+V3_SNAPSHOT_MAX_SECONDS = 30.0
+V3_DELETE_MAX_SECONDS = 120.0
+MSI_INSPECT_MAX_SECONDS = 5.0
 _JOB_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")   # a job id becomes a file name and a folder name
 # `.uninstallerx-recovery`, or with a number when something that is not a plain folder already has that name.
 _RECOVERY_NAME = re.compile(re.escape(RECOVERY_DIR) + r"(-[1-9])?$")
@@ -101,6 +114,20 @@ def _known_folder(fid: str) -> str | None:
         return path.value
     finally:
         ctypes.windll.ole32.CoTaskMemFree(path)
+
+
+def _msi_probe_worker(send, path: str) -> None:
+    """Isolate Windows Installer's parser from the GUI and job deadline."""
+    try:
+        metadata = WindowsHost(Path(path).parent)._inspect_msi_direct(path)
+        send.send(metadata)
+    except BaseException:
+        try:
+            send.send(None)
+        except (OSError, EOFError):
+            pass
+    finally:
+        send.close()
 
 
 def _shell_link_paths(path: str) -> tuple[str, str | None] | None:
@@ -474,6 +501,8 @@ class WindowsHost:
         out = []
         with os.scandir(base) as it:
             for e in it:
+                if len(out) >= MAX_DIRECTORY_ENTRIES:
+                    raise OSError(f"directory entry limit exceeded: {base}")
                 try:  # on Windows this stat comes with the directory entry, no extra system call
                     out.append(self._info(os.path.join(base, e.name), e.stat(follow_symlinks=False)))
                 except OSError as exc:
@@ -493,13 +522,19 @@ class WindowsHost:
 
     def pe_info(self, path: str, signature: bool = False) -> PeInfo | None:
         p = norm_path(path)
-        if not os.path.isfile(p):
+        before = self.file_stamp(p)
+        if before is None:
             return None
         try:
             product, company, *rest = _version_strings(p)
         except (OSError, ValueError, ctypes.ArgumentError):
             product, company, rest = None, None, []
-        return PeInfo(product, company, _signer(p) if signature else None, rest[0] if rest else None)
+        if self.file_stamp(p) != before:
+            return None
+        signer = _signer(p) if signature else None
+        if self.file_stamp(p) != before:
+            return None
+        return PeInfo(product, company, signer, rest[0] if rest else None)
 
     def canonical_path(self, path: str) -> str | None:
         """The path with every short (8.3) name replaced by the real name, or None when nothing is there. Links are
@@ -565,26 +600,50 @@ class WindowsHost:
                 return
             cur = up
 
-    def _v3_file_digest(self, path: str, before: os.stat_result) -> str:
-        if before.st_size > 2 * 1024 * 1024 * 1024:
-            raise OSError("file snapshot exceeds 2 GiB")
+    def file_stamp(self, path: str) -> FileStamp | None:
+        try:
+            p = norm_path(path)
+            if parent(p) != p:
+                self._v3_plain_chain(parent(p))
+            st = os.lstat(p)
+        except (OSError, ValueError):
+            return None
+        if self._v3_reparse(st) or not stat_mod.S_ISREG(st.st_mode):
+            return None
+        return FileStamp(p, st.st_size, (st.st_dev, st.st_ino), st.st_mtime_ns,
+                         self._v3_creation_ns(st))
+
+    def _v3_file_digest(self, path: str, before: os.stat_result, *, deadline: float) -> str:
+        if before.st_size > V3_SNAPSHOT_MAX_BYTES:
+            raise OSError("file snapshot exceeds 512 MiB")
+        if time.monotonic() >= deadline:
+            raise OSError("file snapshot time limit exceeded")
         digest = hashlib.sha256()
         with open(path, "rb") as fh:
             opened = os.fstat(fh.fileno())
             if self._v3_reparse(opened) or self._v3_identity(opened) != self._v3_identity(before):
                 raise OSError("file changed before it could be read")
             for chunk in iter(lambda: fh.read(1 << 20), b""):
+                if time.monotonic() >= deadline:
+                    raise OSError("file snapshot time limit exceeded")
                 digest.update(chunk)
+            if time.monotonic() >= deadline:
+                raise OSError("file snapshot time limit exceeded")
             if self._v3_identity(os.fstat(fh.fileno())) != self._v3_identity(before):
                 raise OSError("file changed while it was read")
         if self._v3_identity(os.lstat(path)) != self._v3_identity(before):
             raise OSError("file changed after it was read")
         return digest.hexdigest()
 
-    def path_snapshot(self, path: str, *, deep: bool = False) -> PathSnapshot | None:
+    def path_snapshot(self, path: str, *, deep: bool = False,
+                      _deadline: float | None = None) -> PathSnapshot | None:
+        deadline = min(time.monotonic() + V3_SNAPSHOT_MAX_SECONDS,
+                       _deadline if _deadline is not None else float("inf"))
         p = norm_path(path)
         if parent(p) != p:
             self._v3_plain_chain(parent(p))
+        if time.monotonic() >= deadline:
+            raise OSError("path snapshot time limit exceeded")
         try:
             root = os.lstat(p)
         except FileNotFoundError:
@@ -600,7 +659,7 @@ class WindowsHost:
                                 target=target)
         if stat_mod.S_ISREG(root.st_mode):
             return PathSnapshot(p, "file", root.st_size, identity, root.st_mtime_ns, self._v3_creation_ns(root),
-                                self._v3_file_digest(p, root))
+                                self._v3_file_digest(p, root, deadline=deadline))
         if not stat_mod.S_ISDIR(root.st_mode):
             raise OSError("path is neither a regular file nor a plain directory")
         if not deep:
@@ -609,6 +668,8 @@ class WindowsHost:
         pending = [p]
         count = total = 0
         while pending:
+            if time.monotonic() >= deadline:
+                raise OSError("directory snapshot time limit exceeded")
             current = pending.pop()
             st = os.lstat(current)
             if self._v3_reparse(st) or not (stat_mod.S_ISREG(st.st_mode) or stat_mod.S_ISDIR(st.st_mode)):
@@ -618,13 +679,20 @@ class WindowsHost:
                 raise OSError("directory snapshot exceeds 4096 entries")
             if stat_mod.S_ISREG(st.st_mode):
                 total += st.st_size
-                if total > 2 * 1024 * 1024 * 1024:
-                    raise OSError("directory snapshot exceeds 2 GiB")
-                content_digest = self._v3_file_digest(current, st)
+                if total > V3_SNAPSHOT_MAX_BYTES:
+                    raise OSError("directory snapshot exceeds 512 MiB")
+                content_digest = self._v3_file_digest(current, st, deadline=deadline)
                 kind = "file"
             else:
                 with os.scandir(current) as entries:
-                    children = sorted((entry.path for entry in entries), key=str.lower)
+                    children = []
+                    for entry in entries:
+                        if time.monotonic() >= deadline:
+                            raise OSError("directory snapshot time limit exceeded")
+                        if count + len(pending) + len(children) >= 4096:
+                            raise OSError("directory snapshot exceeds 4096 entries")
+                        children.append(entry.path)
+                    children.sort(key=str.lower)
                 pending.extend(reversed(children))
                 content_digest = ""
                 kind = "dir"
@@ -633,13 +701,36 @@ class WindowsHost:
                                 self._v3_creation_ns(st), content_digest)).encode("utf-8", "surrogatepass"))
         if self._v3_identity(os.lstat(p)) != self._v3_identity(root):
             raise OSError("directory changed during snapshot")
+        if time.monotonic() >= deadline:
+            raise OSError("directory snapshot time limit exceeded")
         return PathSnapshot(p, "dir", root.st_size, identity, root.st_mtime_ns, self._v3_creation_ns(root),
                             digest.hexdigest(), True, count)
 
     def read_file_excerpt(self, path: str, *, offset: int = 0, limit: int = 4096,
-                          expected: PathSnapshot | None = None) -> FileExcerpt:
+                          expected: PathSnapshot | FileStamp | None = None) -> FileExcerpt:
         if not 0 <= offset or not 1 <= limit <= 16384:
             raise ValueError("excerpt offset or limit is invalid")
+        if isinstance(expected, FileStamp):
+            before = self.file_stamp(path)
+            if before is None or before != expected:
+                raise OSError("file is absent or changed")
+            with open(before.path, "rb") as fh:
+                opened = os.fstat(fh.fileno())
+                if self._v3_reparse(opened) or self._v3_identity(opened) != (
+                        before.identity[0], before.identity[1], before.size,
+                        before.mtime_ns, before.ctime_ns):
+                    raise OSError("file changed before excerpt")
+                fh.seek(offset)
+                data = fh.read(limit)
+                if self._v3_identity(os.fstat(fh.fileno())) != (
+                        before.identity[0], before.identity[1], before.size,
+                        before.mtime_ns, before.ctime_ns):
+                    raise OSError("file changed during excerpt")
+            if self.file_stamp(path) != before:
+                raise OSError("file changed during excerpt")
+            encoding, value = decode_excerpt(data)
+            return FileExcerpt(before.path, offset, len(data), encoding, value,
+                               hashlib.sha256(data).hexdigest())
         before = self.path_snapshot(path)
         if before is None or before.kind != "file" or (expected is not None and before != expected):
             raise OSError("file is absent or changed")
@@ -725,9 +816,221 @@ class WindowsHost:
             manifest = inspect_zip_stream(fh, before.path, before.size, before.digest or "")
         return replace(manifest, snapshot=before) if manifest is not None and self.path_snapshot(path) == before else None
 
+    def inspect_zip_metadata(self, path: str) -> ZipMetadata | None:
+        """Inspect a distribution ZIP without hashing or extracting its payload."""
+        try:
+            stamp = self.file_stamp(path)
+            if (stamp is None or not stamp.path.lower().endswith(".zip") or
+                    stamp.size > MAX_ZIP_METADATA_IMAGE_BYTES):
+                return None
+            deadline = time.monotonic() + MAX_ZIP_METADATA_SECONDS
+            with open(stamp.path, "rb") as fh:
+                opened = os.fstat(fh.fileno())
+                expected = (stamp.identity[0], stamp.identity[1], stamp.size,
+                            stamp.mtime_ns, stamp.ctime_ns)
+                if self._v3_reparse(opened) or self._v3_identity(opened) != expected:
+                    return None
+                manifest = inspect_zip_stream(fh, stamp.path, stamp.size, "",
+                                              max_archive_bytes=MAX_ZIP_METADATA_IMAGE_BYTES,
+                                              deadline=deadline)
+                if self._v3_identity(os.fstat(fh.fileno())) != expected:
+                    return None
+            if manifest is None or time.monotonic() >= deadline or self.file_stamp(path) != stamp:
+                return None
+            return ZipMetadata(stamp.path, stamp.size, manifest.entries, manifest.total_size)
+        except (OSError, ValueError):
+            return None
+
+    def inspect_iso(self, path: str) -> IsoMetadata | None:
+        """Read ISO9660 identity hints with at most 18 KiB of image data.
+
+        ISO contents are untrusted evidence. This neither mounts the image nor
+        hashes its potentially very large payload.
+        """
+        try:
+            p = norm_path(path)
+            if not p.lower().endswith((".iso", ".img")):
+                return None
+            self._v3_plain_chain(parent(p))
+            before = os.lstat(p)
+            if (self._v3_reparse(before) or not stat_mod.S_ISREG(before.st_mode) or
+                    before.st_size < (ISO_DESCRIPTOR_START + 1) * ISO_SECTOR_SIZE or
+                    before.st_size > ISO_MAX_IMAGE_BYTES):
+                return None
+            identity = self._v3_identity(before)
+            with open(p, "rb") as fh:
+                opened = os.fstat(fh.fileno())
+                if self._v3_reparse(opened) or self._v3_identity(opened) != identity:
+                    return None
+                fh.seek(ISO_DESCRIPTOR_START * ISO_SECTOR_SIZE)
+                descriptors = fh.read(ISO_MAX_DESCRIPTORS * ISO_SECTOR_SIZE)
+                primary = iso_primary_descriptor(descriptors)
+                if primary is None:
+                    return None
+                volume, application, root_extent, root_size = primary
+                root_offset = root_extent * ISO_SECTOR_SIZE
+                read_size = min(root_size, ISO_SECTOR_SIZE)
+                if root_offset + read_size > before.st_size:
+                    return None
+                fh.seek(root_offset)
+                names = iso_root_names(fh.read(read_size))
+                if self._v3_identity(os.fstat(fh.fileno())) != identity:
+                    return None
+            if self._v3_identity(os.lstat(p)) != identity:
+                return None
+            return IsoMetadata(p, before.st_size, volume, application, names)
+        except (OSError, ValueError):
+            return None
+
+    def inspect_msi(self, path: str) -> MsiMetadata | None:
+        """Inspect MSI metadata in a disposable process with a hard timeout.
+
+        `msi.dll` parses untrusted installer databases synchronously. A native
+        call can block despite in-process deadline checks, so only the child
+        opens that database. Parent checks the file identity again afterwards.
+        """
+        try:
+            p = norm_path(path)
+            if not p.lower().endswith(".msi"):
+                return None
+            before = self.file_stamp(p)
+            if before is None or before.size < 512 or before.size > MSI_MAX_IMAGE_BYTES:
+                return None
+            with open(p, "rb") as fh:
+                opened = os.fstat(fh.fileno())
+                if self._v3_reparse(opened) or self._v3_identity(opened) != (
+                        before.identity[0], before.identity[1], before.size,
+                        before.mtime_ns, before.ctime_ns):
+                    return None
+                if fh.read(len(MSI_CFB_SIGNATURE)) != MSI_CFB_SIGNATURE:
+                    return None
+            if self.file_stamp(p) != before:
+                return None
+            ctx = multiprocessing.get_context("spawn")
+            receive, send = ctx.Pipe(duplex=False)
+            process = ctx.Process(target=_msi_probe_worker, args=(send, p), daemon=True)
+            started = False
+            try:
+                deadline = time.monotonic() + MSI_INSPECT_MAX_SECONDS
+                process.start()
+                started = True
+                send.close()
+                remaining = max(0.0, deadline - time.monotonic())
+                if not receive.poll(remaining):
+                    return None
+                metadata = receive.recv()
+                if not isinstance(metadata, MsiMetadata) or metadata.path != p or \
+                        metadata.size != before.size or self.file_stamp(p) != before:
+                    return None
+                return metadata
+            finally:
+                receive.close()
+                send.close()
+                if started:
+                    if process.is_alive():
+                        process.terminate()
+                    process.join(timeout=1.0)
+                    if process.is_alive():
+                        process.kill()
+                        process.join(timeout=1.0)
+                    process.close()
+        except (OSError, ValueError, AttributeError, EOFError, BrokenPipeError,
+                AssertionError, RuntimeError):
+            return None
+
+    def _inspect_msi_direct(self, path: str) -> MsiMetadata | None:
+        """Read three installer Property rows without invoking an installation.
+
+        Windows Installer opens the database read-only. File identity is checked
+        around the native query; malformed, redirected or changing files yield
+        no metadata. Calls use fixed SQL and bounded output buffers.
+        """
+        try:
+            p = norm_path(path)
+            if not p.lower().endswith(".msi"):
+                return None
+            before = self.file_stamp(p)
+            if before is None or before.size < 512 or before.size > MSI_MAX_IMAGE_BYTES:
+                return None
+            with open(p, "rb") as fh:
+                opened = os.fstat(fh.fileno())
+                if self._v3_reparse(opened) or self._v3_identity(opened) != (
+                        before.identity[0], before.identity[1], before.size,
+                        before.mtime_ns, before.ctime_ns):
+                    return None
+                if fh.read(len(MSI_CFB_SIGNATURE)) != MSI_CFB_SIGNATURE:
+                    return None
+            if self.file_stamp(p) != before:
+                return None
+            msi = ctypes.windll.msi
+            handle = wintypes.UINT
+            msi.MsiOpenDatabaseW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(handle)]
+            msi.MsiOpenDatabaseW.restype = wintypes.UINT
+            msi.MsiDatabaseOpenViewW.argtypes = [handle, wintypes.LPCWSTR, ctypes.POINTER(handle)]
+            msi.MsiDatabaseOpenViewW.restype = wintypes.UINT
+            msi.MsiViewExecute.argtypes = [handle, handle]
+            msi.MsiViewExecute.restype = wintypes.UINT
+            msi.MsiViewFetch.argtypes = [handle, ctypes.POINTER(handle)]
+            msi.MsiViewFetch.restype = wintypes.UINT
+            msi.MsiRecordGetStringW.argtypes = [handle, wintypes.UINT, wintypes.LPWSTR,
+                                                  ctypes.POINTER(wintypes.DWORD)]
+            msi.MsiRecordGetStringW.restype = wintypes.UINT
+            msi.MsiViewClose.argtypes = [handle]
+            msi.MsiViewClose.restype = wintypes.UINT
+            msi.MsiCloseHandle.argtypes = [handle]
+            msi.MsiCloseHandle.restype = wintypes.UINT
+            started = time.monotonic()
+            db = handle()
+            # MSIDBOPEN_READONLY is the null persistence mode, not an empty string.
+            if msi.MsiOpenDatabaseW(p, None, ctypes.byref(db)) != 0:
+                return None
+            try:
+                fields: dict[str, str] = {}
+                for property_name in ("ProductName", "Manufacturer", "ProductCode"):
+                    if time.monotonic() - started > MSI_INSPECT_MAX_SECONDS:
+                        return None
+                    view = handle()
+                    sql = ("SELECT `Value` FROM `Property` WHERE `Property`='" +
+                           property_name + "'")
+                    if msi.MsiDatabaseOpenViewW(db, sql, ctypes.byref(view)) != 0:
+                        return None
+                    try:
+                        if msi.MsiViewExecute(view, 0) != 0:
+                            return None
+                        record = handle()
+                        if msi.MsiViewFetch(view, ctypes.byref(record)) != 0:
+                            return None
+                        try:
+                            size = wintypes.DWORD(512)
+                            buf = ctypes.create_unicode_buffer(513)
+                            if msi.MsiRecordGetStringW(record, 1, buf, ctypes.byref(size)) != 0 or \
+                                    not 0 < size.value <= 512:
+                                return None
+                            fields[property_name] = buf.value
+                        finally:
+                            msi.MsiCloseHandle(record)
+                    finally:
+                        msi.MsiViewClose(view)
+                        msi.MsiCloseHandle(view)
+                if time.monotonic() - started > MSI_INSPECT_MAX_SECONDS or self.file_stamp(p) != before:
+                    return None
+                return MsiMetadata(p, before.size, fields["ProductName"], fields["Manufacturer"],
+                                   fields["ProductCode"])
+            finally:
+                msi.MsiCloseHandle(db)
+        except (OSError, ValueError, AttributeError, ctypes.ArgumentError):
+            return None
+
     def _v3_zip_member(self, path: str, member_name: str, expected: ZipManifest | None):
-        manifest = self.inspect_zip(path)
-        if manifest is None or (expected is not None and manifest != expected):
+        # A validated manifest plus an unchanged whole-file snapshot is enough to
+        # reuse its directory. Re-inspecting before every member rehashed the
+        # entire archive several times during one review.
+        if expected is not None:
+            manifest = expected if expected.snapshot is not None and \
+                self.path_snapshot(path) == expected.snapshot else None
+        else:
+            manifest = self.inspect_zip(path)
+        if manifest is None:
             return None
         entry = next((e for e in manifest.entries if e.name == member_name and not e.is_dir), None)
         return manifest if entry is not None and entry.size <= MAX_ZIP_MEMBER_BYTES else None
@@ -756,11 +1059,12 @@ class WindowsHost:
             return None
         digest = hashlib.sha256()
         total = 0
+        deadline = time.monotonic() + MAX_ZIP_HASH_SECONDS
         try:
             with zipfile.ZipFile(manifest.path) as archive, archive.open(member_name) as member:
                 for chunk in iter(lambda: member.read(1 << 20), b""):
                     total += len(chunk)
-                    if total > MAX_ZIP_MEMBER_BYTES:
+                    if total > MAX_ZIP_MEMBER_BYTES or time.monotonic() >= deadline:
                         return None
                     digest.update(chunk)
         except (OSError, ValueError, EOFError, zipfile.BadZipFile):
@@ -873,37 +1177,105 @@ class WindowsHost:
 
     # ---------------------------------------------------------- v3 permanent changes
     def delete_path_permanent(self, path: str, expected: PathSnapshot) -> None:
+        deadline = time.monotonic() + V3_DELETE_MAX_SECONDS
         p = norm_path(path)
         if (parent(p) == p or expected.path != p or expected.kind == "junction" or
                 (expected.kind == "dir" and not expected.deep) or alias_problem(p)):
             raise OSError("invalid permanent deletion snapshot")
-        actual = self.path_snapshot(p, deep=expected.deep)
-        if actual != expected:
-            raise OSError("path changed since review")
         self._v3_plain_chain(parent(p))
         if expected.kind == "file":
-            if self.path_snapshot(p) != expected:
+            actual = self.path_snapshot(p, _deadline=deadline)
+            if actual != expected:
+                raise OSError("path changed since review")
+            stamp = self.file_stamp(p)
+            if stamp is None or (
+                    stamp.path, stamp.size, stamp.identity, stamp.mtime_ns, stamp.ctime_ns) != (
+                    expected.path, expected.size, expected.identity, expected.mtime_ns, expected.ctime_ns):
                 raise OSError("file changed immediately before deletion")
+            if time.monotonic() >= deadline:
+                raise OSError("permanent deletion time limit exceeded")
             os.unlink(p)
             return
-        # A complete, bounded tree is checked before the first irreversible deletion. Reparse points anywhere in
-        # the tree are refused by path_snapshot(deep=True). Leaf checks below also catch late substitutions.
+        # Build the same complete-tree digest as path_snapshot(deep=True) while
+        # capturing each leaf's reviewed snapshot. This is one streaming pass,
+        # followed by per-leaf rechecks during deletion; a second and third
+        # full-tree hash would add no protection against changes after this pass.
+        actual = self.path_snapshot(p, _deadline=deadline)
+        if actual is None or actual.kind != "dir" or (
+                actual.path, actual.size, actual.identity, actual.mtime_ns, actual.ctime_ns) != (
+                expected.path, expected.size, expected.identity, expected.mtime_ns, expected.ctime_ns):
+            raise OSError("path changed since review")
         pending = [p]
         entries = []
+        directory_children = {}
+        tree_digest = hashlib.sha256()
+        # The reviewed snapshot is a hard ceiling. Another process may add files
+        # after the first deep check; do not let the second traversal allocate or
+        # hash an unbounded, attacker-grown tree before noticing the mismatch.
+        entry_ceiling = min(expected.entry_count, 4096)
         while pending:
+            if time.monotonic() >= deadline:
+                raise OSError("permanent deletion time limit exceeded")
             current = pending.pop()
             st = os.lstat(current)
             if self._v3_reparse(st):
                 raise OSError("directory tree acquired a reparse point")
-            entries.append((current, self.path_snapshot(current)))
+            if len(entries) >= entry_ceiling:
+                raise OSError("directory grew beyond reviewed snapshot before deletion")
+            before = self.path_snapshot(current, _deadline=deadline)
+            if before is None or before.kind not in ("file", "dir") or self._v3_identity(st) != (
+                    before.identity[0], before.identity[1], before.size, before.mtime_ns, before.ctime_ns):
+                raise OSError("directory changed during pre-deletion check")
+            entries.append((current, before))
             if stat_mod.S_ISDIR(st.st_mode):
+                if before.kind != "dir":
+                    raise OSError("directory type changed during pre-deletion check")
                 with os.scandir(current) as children:
-                    pending.extend(child.path for child in children)
-        if len(entries) != expected.entry_count or self.path_snapshot(p, deep=True) != expected:
+                    names = []
+                    for child in children:
+                        if time.monotonic() >= deadline:
+                            raise OSError("permanent deletion time limit exceeded")
+                        if len(entries) + len(pending) + len(names) >= entry_ceiling:
+                            raise OSError("directory grew beyond reviewed snapshot before deletion")
+                        names.append(child.path)
+                    names.sort(key=str.lower)
+                    directory_children[current] = tuple(names)
+                    pending.extend(reversed(names))
+            elif before.kind != "file":
+                raise OSError("file type changed during pre-deletion check")
+            rel = current[len(p):].lstrip("\\").lower()
+            tree_digest.update(repr((rel, before.kind, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns,
+                                     self._v3_creation_ns(st), before.digest or "")).encode(
+                                         "utf-8", "surrogatepass"))
+        if (len(entries) != expected.entry_count or tree_digest.hexdigest() != expected.digest or
+                self._v3_identity(os.lstat(p)) != (expected.identity[0], expected.identity[1],
+                                                   expected.size, expected.mtime_ns, expected.ctime_ns)):
             raise OSError("directory changed before deletion")
+        # A second bounded *metadata* pass narrows the race after the tree
+        # digest was assembled. It catches children added to an intermediate
+        # folder after that folder was first enumerated, without rehashing all
+        # file contents. Per-leaf content snapshots still run before unlink.
+        for current, before in entries:
+            if before.kind != "dir":
+                continue
+            if time.monotonic() >= deadline or self.path_snapshot(current, _deadline=deadline) != before:
+                raise OSError("directory changed before deletion")
+            known = directory_children[current]
+            names = []
+            with os.scandir(current) as children:
+                for child in children:
+                    if time.monotonic() >= deadline:
+                        raise OSError("permanent deletion time limit exceeded")
+                    if len(names) >= len(known):
+                        raise OSError("directory grew beyond reviewed snapshot before deletion")
+                    names.append(child.path)
+            if tuple(sorted(names, key=str.lower)) != known:
+                raise OSError("directory changed before deletion")
         for current, before in reversed(entries):
+            if time.monotonic() >= deadline:
+                raise OSError("permanent deletion time limit exceeded")
             self._v3_plain_chain(parent(current))
-            now = self.path_snapshot(current)
+            now = self.path_snapshot(current, _deadline=deadline)
             if before.kind == "file":
                 if now != before:
                     raise OSError(f"file changed during deletion: {current}")
@@ -1102,12 +1474,15 @@ class WindowsHost:
             winreg.DeleteValue(k, name)
         return MoveRecord(f"{reg_key(key)}\\{name}", rid)
 
-    def run_uninstaller(self, command: str, timeout_s: int) -> UninstallerResult:
+    def run_uninstaller(self, command: str, timeout_s: int, *, on_event=None,
+                        target_removed=None) -> UninstallerResult:
         msi = MSI_COMMAND.match(command)
+        # Keep our working directory outside the app being removed. A process that inherits the install folder as
+        # its CWD can prevent Windows from deleting that folder even after the app's files are gone.
+        system32 = _system_directory() or self.known_folders().get("SYSTEM32")
+        if not system32:
+            raise OSError("the Windows system folder could not be determined")
         if msi:   # always the system's own Windows Installer, whatever path the record wrote
-            system32 = _system_directory() or self.known_folders().get("SYSTEM32")
-            if not system32:
-                raise OSError("the Windows system folder could not be determined")
             argv = (system32 + "\\msiexec.exe", f"/{msi.group('mode')}{msi.group('code')}")
         else:
             # The program is located by the same function the gate used, so the file that was checked is the file
@@ -1121,9 +1496,12 @@ class WindowsHost:
             info = self.stat(argv[0])
             if info is None or info.kind != "file":
                 raise OSError("the uninstaller is not a plain file")
-        run = run_vendor(argv, cwd=Path(argv[0]).parent, closing=self.closing, on_event=lambda *a, **k: None,
+        run = run_vendor(argv, cwd=Path(system32), closing=self.closing,
+                         on_event=on_event or (lambda *a, **k: None),
+                         target_removed=target_removed,
                          timeout=timeout_s)
-        return UninstallerResult(run.exit_code, run.state)
+        return UninstallerResult(run.exit_code, run.state, run.total_processes > 0,
+                                 run.total_processes, run.active_processes)
 
     def _check_entry(self, job_id: str, entry: dict) -> None:
         """Raise unless a journal entry is one this program could have written for this job.

@@ -14,7 +14,9 @@ import hashlib
 import io
 import stat as stat_mod
 import struct
+import time
 import zipfile
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import PureWindowsPath
 from typing import Literal, Protocol
@@ -161,7 +163,10 @@ class Package:
 @dataclass(frozen=True)
 class UninstallerResult:
     exit_code: int | None
-    state: Literal["completed", "timed_out", "cancelled", "monitor_failed"] = "completed"
+    state: Literal["completed", "primary_removed", "timed_out", "cancelled", "monitor_failed"] = "completed"
+    started: bool = True
+    total_processes: int = 0
+    active_processes: int = 0
 
 
 @dataclass(frozen=True)
@@ -187,6 +192,16 @@ class PathSnapshot:
     deep: bool = False
     entry_count: int = 1
     target: str | None = None
+
+
+@dataclass(frozen=True)
+class FileStamp:
+    """Cheap file identity observed without reading or hashing its contents."""
+    path: str
+    size: int
+    identity: tuple[int, int]
+    mtime_ns: int
+    ctime_ns: int
 
 
 @dataclass(frozen=True)
@@ -223,6 +238,35 @@ class ZipManifest:
     total_size: int
     archive_sha256: str
     snapshot: PathSnapshot | None = None
+
+
+@dataclass(frozen=True)
+class ZipMetadata:
+    """Bounded ZIP central-directory facts, without an archive content hash."""
+    path: str
+    size: int
+    entries: tuple[ZipEntry, ...]
+    total_size: int
+
+
+@dataclass(frozen=True)
+class IsoMetadata:
+    """Bounded, untrusted ISO9660 directory facts; never proof of ownership."""
+    path: str
+    size: int
+    volume_id: str
+    application_id: str
+    root_names: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class MsiMetadata:
+    """Untrusted identity fields read from an MSI database without installing it."""
+    path: str
+    size: int
+    product_name: str
+    manufacturer: str
+    product_code: str
 
 
 @dataclass(frozen=True)
@@ -309,15 +353,96 @@ MAX_ZIP_ENTRIES = 4096
 MAX_ZIP_CENTRAL_BYTES = 16 * 1024 * 1024
 MAX_ZIP_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 MAX_ZIP_ARCHIVE_BYTES = 128 * 1024 * 1024
-MAX_ZIP_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_ZIP_METADATA_IMAGE_BYTES = 4 * 1024 * 1024 * 1024
+MAX_ZIP_METADATA_SECONDS = 5.0
+# Portable applications can contain one large executable even when the compressed
+# distribution archive is small. Hash one member at a time with a separate bound.
+MAX_ZIP_MEMBER_BYTES = 512 * 1024 * 1024
+MAX_ZIP_HASH_BYTES = 512 * 1024 * 1024
+MAX_ZIP_HASH_SECONDS = 30.0
+
+ISO_SECTOR_SIZE = 2048
+ISO_DESCRIPTOR_START = 16
+ISO_MAX_DESCRIPTORS = 8
+ISO_MAX_IMAGE_BYTES = 4 * 1024 * 1024 * 1024
+MSI_MAX_IMAGE_BYTES = 2 * 1024 * 1024 * 1024
+MSI_CFB_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
 
-def inspect_zip_stream(stream: io.BufferedIOBase, path: str, size: int, digest: str) -> ZipManifest | None:
+def iso_primary_descriptor(sectors: bytes) -> tuple[str, str, int, int] | None:
+    """Return the ISO9660 volume/app IDs and root extent from at most eight descriptors.
+
+    This is a small metadata parse, not archive extraction. All values come from
+    the image and must be treated as claims when assessing app ownership.
+    """
+    if len(sectors) > ISO_MAX_DESCRIPTORS * ISO_SECTOR_SIZE:
+        return None
+    for offset in range(0, len(sectors) - ISO_SECTOR_SIZE + 1, ISO_SECTOR_SIZE):
+        block = sectors[offset:offset + ISO_SECTOR_SIZE]
+        if block[1:6] != b"CD001" or block[6] != 1:
+            return None
+        if block[0] == 255:
+            break
+        if block[0] != 1:
+            continue
+        root = block[156:190]
+        if len(root) != 34 or root[0] < 34 or not (root[25] & 2):
+            return None
+        extent = int.from_bytes(root[2:6], "little")
+        root_size = int.from_bytes(root[10:14], "little")
+        if not extent or not root_size:
+            return None
+        try:
+            volume = block[40:72].decode("ascii").strip(" \x00")
+            application = block[574:702].decode("ascii").strip(" \x00")
+        except UnicodeDecodeError:
+            return None
+        if any(ord(char) < 32 or ord(char) == 127 for char in volume + application):
+            return None
+        return volume, application, extent, root_size
+    return None
+
+
+def iso_root_names(sector: bytes) -> tuple[str, ...]:
+    """Read up to 64 names from one ISO9660 root-directory sector."""
+    if len(sector) > ISO_SECTOR_SIZE:
+        return ()
+    names: list[str] = []
+    pos = 0
+    while pos < len(sector) and len(names) < 64:
+        length = sector[pos]
+        if length == 0:
+            break
+        if length < 34 or pos + length > len(sector):
+            return ()
+        record = sector[pos:pos + length]
+        name_size = record[32]
+        if 33 + name_size > length:
+            return ()
+        raw = record[33:33 + name_size]
+        if raw not in (b"\x00", b"\x01"):
+            try:
+                name = raw.decode("ascii").split(";", 1)[0].strip(" \x00")
+            except UnicodeDecodeError:
+                return ()
+            if any(ord(char) < 32 or ord(char) == 127 for char in name):
+                return ()
+            if name:
+                names.append(name[:128])
+        pos += length
+    return tuple(names)
+
+
+def inspect_zip_stream(stream: io.BufferedIOBase, path: str, size: int, digest: str, *,
+                       max_archive_bytes: int = MAX_ZIP_ARCHIVE_BYTES,
+                       deadline: float | None = None) -> ZipManifest | None:
     """Read validated ZIP metadata only. Never expand or extract members."""
-    if size > MAX_ZIP_ARCHIVE_BYTES or size < _ZIP_END.size:
+    if size > max_archive_bytes or size < _ZIP_END.size or (deadline is not None and time.monotonic() >= deadline):
         return None
     stream.seek(max(0, size - 65535 - _ZIP_END.size - 20))
     tail = stream.read(65535 + _ZIP_END.size + 20)
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
     pos = tail.rfind(b"PK\x05\x06")
     if pos < 0 or pos + _ZIP_END.size > len(tail) or (pos >= 20 and tail[pos - 20:pos - 16] == b"PK\x06\x07"):
         return None
@@ -331,9 +456,13 @@ def inspect_zip_stream(stream: io.BufferedIOBase, path: str, size: int, digest: 
     try:
         with zipfile.ZipFile(stream) as archive:
             infos = archive.infolist()
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             if len(infos) != count:
                 return None
             for info in infos:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return None
                 name = info.filename
                 parts = name.removesuffix("/").split("/")
                 if (not parts or any(not p or p in {".", ".."} or p.rstrip(". ") != p
@@ -522,12 +651,16 @@ class Host(Protocol):
     def canonical_path(self, path: str) -> str | None: ...   # the system's own spelling (long names); None if absent
     def msi_product_name(self, product_code: str) -> str | None: ...  # as Windows Installer reports it
     def path_snapshot(self, path: str, *, deep: bool = False) -> PathSnapshot | None: ...
+    def file_stamp(self, path: str) -> FileStamp | None: ...
     def read_file_excerpt(self, path: str, *, offset: int = 0, limit: int = 4096,
-                          expected: PathSnapshot | None = None) -> FileExcerpt: ...
+                          expected: PathSnapshot | FileStamp | None = None) -> FileExcerpt: ...
     def search_file_content(self, path: str, terms: list[str], *, max_bytes: int = 2_097_152,
                             max_hits: int = 12) -> list[ContentHit]: ...
     def shortcut_target(self, path: str) -> str | None: ...
     def inspect_zip(self, path: str) -> ZipManifest | None: ...
+    def inspect_zip_metadata(self, path: str) -> ZipMetadata | None: ...
+    def inspect_iso(self, path: str) -> IsoMetadata | None: ...
+    def inspect_msi(self, path: str) -> MsiMetadata | None: ...
     def read_zip_member_excerpt(self, path: str, member_name: str, *, limit: int = 2048,
                                 expected: ZipManifest | None = None) -> FileExcerpt | None: ...
     def zip_member_sha256(self, path: str, member_name: str, *,
@@ -540,7 +673,9 @@ class Host(Protocol):
     # --- changes (executor only, after the gate and approval) ---
     def move_to_recovery(self, path: str, job_id: str) -> MoveRecord: ...
     def delete_registry_value(self, key: str, name: str, job_id: str) -> MoveRecord: ...
-    def run_uninstaller(self, command: str, timeout_s: int) -> UninstallerResult: ...
+    def run_uninstaller(self, command: str, timeout_s: int, *,
+                        on_event: Callable[..., None] | None = None,
+                        target_removed: Callable[[], bool] | None = None) -> UninstallerResult: ...
     def restore(self, record: MoveRecord) -> None: ...
     def delete_path_permanent(self, path: str, expected: PathSnapshot) -> None: ...
     def delete_registry_value_permanent(self, key: str, name: str, *, view: str = "64",

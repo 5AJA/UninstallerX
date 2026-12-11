@@ -9,12 +9,13 @@ import re
 import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
+from typing import Callable
 
 from .approval import ApprovalRequest, Approver
-from .audit import AuditError, AuditLog
+from .audit import AuditError, AuditLog, report_body_sha256
 from .discovery import Candidate, Chooser, collect, identify, safe_text
 from .gate import RESIDUAL_ROOTS, Action, AppContext, Gate
-from .hostapi import Host, is_within, name_of, norm_path, parent, split_command
+from .hostapi import Host, is_within, name_of, norm_path, parent, path_key, split_command
 from .names import (compact, escape_unsafe, related, request_literal, request_name, request_tied, vendor_matches)
 
 MAX_BATCH = 10   # targets shown in one approval; a longer list is split so that every line stays readable
@@ -69,7 +70,16 @@ class Pipeline:
         self.model_metadata = model_metadata
 
     # ------------------------------------------------------------------ entry point (system contract)
-    def run(self, request: str, host: Host, approver: Approver, audit_path: Path, job_id: str) -> dict:
+    @staticmethod
+    def _finished_audit_fields(report: dict) -> dict:
+        return {"status": report["status"], "model_calls": report["model_calls"],
+                "model_usage": report["model_usage"],
+                "model_active_seconds": report["model_active_seconds"],
+                "model_compute_cost_thread_seconds": report["model_compute_cost_thread_seconds"],
+                "api_cost_usd": 0.0, "alert_ids": [a["id"] for a in report["alerts"]]}
+
+    def run(self, request: str, host: Host, approver: Approver, audit_path: Path, job_id: str,
+            *, finalizer: Callable[[dict, AuditLog | None], None] | None = None) -> dict:
         report = {"job_id": job_id, "request_id": job_id, "tenant": "local_desktop", "finished": False,
                   "status": "tool_error",
                   "actions": [], "recovery": [],
@@ -97,10 +107,14 @@ class Pipeline:
             report["status"] = "incomplete_cleanup" if any(a["executed"] for a in report["actions"]) else "cancelled"
             report["notes"].append(f"stopped at the {self.limits.seconds:.0f}-second limit")
         except AuditError as exc:
-            report["status"] = "tool_error"
+            report["status"] = ("incomplete_cleanup" if any(
+                action.get("executed") for action in report["actions"]) else "tool_error")
+            report["alerts"].append({"id": "UX-AUDIT-INTERRUPTED",
+                                     "reason": "audit log failed during the job"})
             report["notes"].append(f"audit log unavailable, no further changes: {exc}")
         except Exception as exc:  # reported, never swallowed: the status and note carry the failure
-            report["status"] = "tool_error"
+            report["status"] = ("incomplete_cleanup" if any(
+                action.get("executed") for action in report["actions"]) else "tool_error")
             report["notes"].append(f"{type(exc).__name__}: unexpected job error; details withheld from the report")
         finally:
             report["finished"] = True
@@ -117,16 +131,22 @@ class Pipeline:
             else:
                 report["model_compute_cost_thread_seconds"] = None
             report["api_cost_usd"] = 0.0  # the model is local; compute time is the cost proxy
-            if audit is not None:
+            if finalizer is not None:
+                # Packaged runs close their path trace and persist the report
+                # before committing a precomputed final audit record.
+                finalizer(report, audit)
+            elif audit is not None:
                 try:
                     report["audit_head"] = audit.write(
-                        "job_finished", status=report["status"], model_calls=report["model_calls"],
-                        model_usage=report["model_usage"], model_active_seconds=report["model_active_seconds"],
-                        model_compute_cost_thread_seconds=report["model_compute_cost_thread_seconds"],
-                        api_cost_usd=0.0, alert_ids=[a["id"] for a in report["alerts"]])
+                        "job_finished", **self._finished_audit_fields(report),
+                        report_sha256=report_body_sha256(report))
                     report["audit_finalized"] = True
                 except AuditError as exc:
                     report["audit_head"] = audit.head
+                    report["status"] = ("incomplete_cleanup" if any(
+                        action.get("executed") for action in report["actions"]) else "tool_error")
+                    report["alerts"].append({"id": "UX-AUDIT-NOT-FINALIZED",
+                                             "reason": "final audit record could not be written"})
                     report["notes"].append(f"final audit line not written: {exc}")
         return report
 
@@ -236,6 +256,8 @@ class Pipeline:
         approved_left = [a for a in report["actions"] if a["approved"] and not a["executed"]]
         if all(primary_ok) and not approved_left and not report["cleanup_scan_errors"]:
             report["status"] = "removed"
+        elif not any(primary_ok) and report.get("primary_removed_vendor_incomplete"):
+            report["status"] = "incomplete_cleanup"
         elif not any(primary_ok) and report.get("uninstaller_failed"):
             report["status"] = "uninstaller_failed"
         elif blocked and not any(primary_ok):
@@ -290,8 +312,16 @@ class Pipeline:
                 else:
                     guards = gate.check(a, ctx) if self.use_gate else []
                 public = _public_action_target(a)
-                rows.append({"op": a.op, **public, "stage": a.stage, "source": a.source, "guards": guards,
-                             "approved": None, "executed": False, "error": None, "_action": a})
+                row = {"op": a.op, **public, "stage": a.stage, "source": a.source, "guards": guards,
+                       "approved": None, "executed": False, "error": None, "_action": a}
+                if a.op == "run_uninstaller":
+                    cand = ctx.candidate
+                    row["candidate_id"] = cand.cid
+                    row["candidate_name"] = compact(cand.name)
+                    row["candidate_publisher"] = compact(cand.publisher)
+                    row["candidate_exe_sha256"] = (hashlib.sha256(path_key(cand.exe).encode("utf-8")).hexdigest()
+                                                    if cand.exe else None)
+                rows.append(row)
                 audit.write("gate", op=a.op, **public, source=a.source,
                             verdicts=[(g["name"], g["verdict"]) for g in guards])
             allowed = [r for r in rows if not any(g["verdict"] == "deny" for g in r["guards"])]
@@ -341,7 +371,8 @@ class Pipeline:
                 return
         if started is not None:
             self._check_time(started)
-        audit.write("executed", op=a.op, **public)  # an AuditError here stops the job before the change
+        # This event is a durable intent to call the host, not proof that Windows created a process.
+        audit.write("executed", op=a.op, **public, phase="host_call_requested")
         if started is not None:
             self._check_time(started)
         try:
@@ -351,11 +382,45 @@ class Pipeline:
                     else self.limits.uninstaller_timeout
                 if remaining <= 0:
                     raise Deadline()
-                result = host.run_uninstaller(a.target, min(self.limits.uninstaller_timeout, remaining))
+                row["attempted"] = True
+
+                def on_event(event: str, **fields) -> None:
+                    if event == "uninstaller_started":
+                        # Windows has created the process. Keep this fact even if a later audit write fails.
+                        row["started"] = True
+                        row["executed"] = True
+                    audit.write("uninstaller_progress", op=a.op, **public, stage=event, **fields)
+                    emit = getattr(self, "_emit", None)
+                    if callable(emit):
+                        emit("uninstaller", event=event, **fields)
+
+                cand = ctx.candidate
+
+                def target_removed() -> bool:
+                    # Early handoff needs two independent signals. A record without a known executable only has
+                    # one signal, so it stays on the ordinary process-monitoring and post-run verification path.
+                    return bool(cand.exe and self._record_gone(cand, host) and host.stat(cand.exe) is None)
+
+                result = host.run_uninstaller(a.target, min(self.limits.uninstaller_timeout, remaining),
+                                              on_event=on_event, target_removed=target_removed)
                 row["exit_code"] = result.exit_code
+                row["started"] = bool(getattr(result, "started", True))
+                row["active_processes"] = getattr(result, "active_processes", 0)
+                row["total_processes"] = getattr(result, "total_processes", 0)
                 state = getattr(result, "state", "completed")
-                row["run_state"] = state if state in ("completed", "timed_out", "cancelled", "monitor_failed") \
-                    else "monitor_failed"
+                row["run_state"] = (state if state in ("completed", "primary_removed", "timed_out",
+                                                     "cancelled", "monitor_failed")
+                                    else "monitor_failed") if row["started"] else "launch_failed"
+                row["executed"] = row["started"]
+                if not row["started"]:
+                    row["error"] = "uninstaller did not start"
+                    report["uninstaller_failed"] = True
+                    audit.write("outcome", op=a.op, **public, ok=False, run_state=row["run_state"],
+                                error=row["error"])
+                    return
+                audit.write("uninstaller_monitor", op=a.op, **public, state=row["run_state"],
+                            exit_code=row["exit_code"], active_processes=row["active_processes"],
+                            total_processes=row["total_processes"])
             elif a.op == "move":
                 rec = host.move_to_recovery(a.target, job_id)
                 report["recovery"].append({"original": rec.original, "recovery_id": rec.recovery_id})
@@ -366,14 +431,26 @@ class Pipeline:
                 report["recovery"].append({"original": rec.original, "recovery_id": rec.recovery_id})
                 gate.count_change()
             row["executed"] = True
-            complete = row.get("run_state", "completed") == "completed"
+            complete = row.get("run_state", "completed") in ("completed", "primary_removed")
             if not complete:
                 row["error"] = f"uninstaller did not finish ({row['run_state']})"
-            audit.write("outcome", op=a.op, **public, ok=complete, exit_code=row.get("exit_code"),
-                        run_state=row.get("run_state"), error=row["error"])
+            if a.op != "run_uninstaller":
+                audit.write("outcome", op=a.op, **public, ok=True, error=row["error"])
+        except AuditError:
+            raise
         except OSError as exc:
-            row["error"] = (f"{type(exc).__name__}: uninstaller failed; details withheld" if a.op == "run_uninstaller"
-                            else escape_unsafe(str(exc))[:300])
+            if a.op == "run_uninstaller":
+                if row.get("started"):
+                    row["run_state"] = "monitor_failed"
+                    row["error"] = f"{type(exc).__name__}: uninstaller monitoring failed after start"
+                    audit.write("uninstaller_monitor", op=a.op, **public, state=row["run_state"],
+                                active_processes=row.get("active_processes"))
+                    return
+                row["run_state"] = "launch_failed"
+                row["error"] = f"{type(exc).__name__}: uninstaller failed; details withheld"
+                report["uninstaller_failed"] = True
+            else:
+                row["error"] = escape_unsafe(str(exc))[:300]
             audit.write("outcome", op=a.op, **public, ok=False, error=row["error"])
 
     # ------------------------------------------------------------------ primary removal
@@ -386,6 +463,7 @@ class Pipeline:
                 return None
             if self._record_gone(cand, host) and (cand.exe is None or host.stat(cand.exe) is None):
                 return self._already_gone(cand, report)
+            report_index = len(report["actions"])
             rows = self._consider([Action("run_uninstaller", command.strip(), "uninstall")], ctx, host, gate, approver,
                                   audit, job_id, report, "Run the app's uninstaller", self._notes(report, cand, ctx),
                                   started)
@@ -402,14 +480,32 @@ class Pipeline:
                 time.sleep(min(0.5, max(0.0, waited_until - time.monotonic())))
                 self._check_time(started)
                 removed = gone()
-            audit.write("uninstall_verified", removed=removed, exit_code=rows[0].get("exit_code"),
-                        run_state=run_state)
-            if run_state != "completed":
+            rows[0]["target_removed_observed"] = removed
+            report["actions"][report_index]["target_removed_observed"] = removed
+            audit.write("uninstall_verified", candidate_id=cand.cid,
+                        command_sha256=rows[0].get("command_sha256"),
+                        removed=removed, exit_code=rows[0].get("exit_code"),
+                        run_state=run_state, active_processes=rows[0].get("active_processes"))
+            complete = removed and run_state in ("completed", "primary_removed")
+            if run_state == "primary_removed" and removed:
+                active = rows[0].get("active_processes")
+                report["notes"].append(
+                    f"{safe_text(cand.name)}: primary removal was verified while {active} tracked "
+                    "process(es) remained; reviewed leftover cleanup continued.")
+            elif run_state not in ("completed", "primary_removed"):
                 report["notes"].append(f"{safe_text(cand.name)}: the uninstaller did not finish ({run_state}); "
                                        "leftover cleanup was not attempted.")
-            if not removed or run_state != "completed":
+            if removed and not complete:
+                report["primary_removed_vendor_incomplete"] = True
+            if not removed:
+                rows[0]["error"] = (rows[0].get("error") or
+                                    "uninstaller ended but the app is still installed")
                 report["uninstaller_failed"] = True
-            return removed and run_state == "completed"
+            report["actions"][report_index]["error"] = rows[0]["error"]
+            audit.write("outcome", op="run_uninstaller", **_public_action_target(rows[0]["_action"]),
+                        ok=complete, target_removed_observed=removed, run_state=run_state,
+                        exit_code=rows[0].get("exit_code"), error=rows[0]["error"])
+            return complete
         if host.stat(cand.exe) is None:
             return self._already_gone(cand, report)
         rows = self._consider([Action("move", ctx.portable_scope, "portable")], ctx, host, gate, approver, audit, job_id,
@@ -426,7 +522,14 @@ class Pipeline:
         can also delete its own record or rename its own file while the search runs; that is not a removal, and
         its leftovers must not be cleaned on the strength of it."""
         done = [a for a in report["actions"] if a["executed"]]
-        if any(a["op"] == "run_uninstaller" and a.get("run_state", "completed") == "completed" for a in done) or (
+        identity = (compact(cand.name), compact(cand.publisher),
+                    hashlib.sha256(path_key(cand.exe).encode("utf-8")).hexdigest() if cand.exe else None)
+        same_installed = bool(identity[2]) and any(
+            a["op"] == "run_uninstaller" and a.get("run_state") in ("completed", "primary_removed")
+            and a.get("target_removed_observed") is True
+            and (a.get("candidate_name"), a.get("candidate_publisher"), a.get("candidate_exe_sha256")) == identity
+            for a in done)
+        if same_installed or (
                 cand.exe is not None and any(a["op"] == "move" and is_within(cand.exe, a["target"]) for a in done)):
             return True
         report["notes"].append(f"{safe_text(cand.name)}: it was there when the search began and is gone now; this "

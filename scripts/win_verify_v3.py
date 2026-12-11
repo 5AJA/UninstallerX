@@ -1,6 +1,6 @@
 """Disposable-VM smoke test for the v3 WindowsHost and permanent removal flow.
 
-This test deletes only its own randomly named executable and Temp fixture. It uses
+This test deletes only its own randomly named portable app folder and Temp fixture. It uses
 a deterministic fake investigator to test orchestration and Windows APIs; it does
 not measure the pinned Qwen model. Run it only in Windows Sandbox or a disposable
 VM, with an output directory outside this repository.
@@ -88,6 +88,8 @@ def run(out: Path) -> dict:
     origin.mkdir()
     exe = origin / (app_name + ".exe")
     exe.write_bytes(b"MZ\x00\x00 synthetic portable probe; no execution is attempted")
+    support = origin / "config.bin"
+    support.write_bytes(b"portable app support data")
     owned = roots["Temp"] / ("opaque-" + token + ".tmp")
     decoy = roots["Temp"] / ("mention-" + token + ".tmp")
     owned.write_text(app_name + "\n" + marker + "\ncache produced by probe\n", encoding="utf-8")
@@ -177,7 +179,7 @@ def run(out: Path) -> dict:
 
         def approve(request) -> bool:
             approval_targets.extend(request.targets)
-            return tuple(request.targets) == (str(exe),)
+            return tuple(request.targets) == (str(origin),)
 
         def review(request) -> set[str]:
             reviews.append(request)
@@ -197,10 +199,11 @@ def run(out: Path) -> dict:
         _check(report["status"] == "removed", f"unexpected status {report['status']}: {report['notes']}")
         _check(report["removal_mode"] == "permanent" and not report["recoverable"],
                "v3 did not use permanent removal")
-        _check(not exe.exists() and not owned.exists(), "approved probe files still exist")
+        _check(not origin.exists() and not exe.exists() and not support.exists() and not owned.exists(),
+               "approved portable folder or Temp file still exists")
         _check(decoy.exists() and hashlib.sha256(decoy.read_bytes()).hexdigest() == original_decoy,
                "unrelated mention file changed")
-        _check(approval_targets == [str(exe)] and reviews,
+        _check(approval_targets == [str(origin)] and reviews,
                "primary/review approvals were not presented")
         _check(any(event.get("kind") == "path" and event.get("path") == str(owned) for event in events),
                "live path trace missed the opaque Temp file")

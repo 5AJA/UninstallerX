@@ -1,8 +1,8 @@
 [project]
 name = "uninstallerx"
-version = "2.0.0.dev0"
+version = "3.0.0.dev0"
 description = "Windows app removal agent with a local model and a code-enforced security gate"
-requires-python = ">=3.11"
+requires-python = ">=3.13,<3.14"
 dependencies = []
 
 [tool.setuptools.packages.find]

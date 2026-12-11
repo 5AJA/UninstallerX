@@ -6,8 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from .hostapi import Host, UninstallRecord, is_within, name_of, norm_path, parent, split_command
-from .names import UNSAFE, compact, escape_unsafe, first_line, is_guid, label, literal_key, tokens
+from .hostapi import Host, UninstallRecord, is_within, name_of, norm_path, parent, path_key, split_command
+from .names import UNSAFE, compact, escape_unsafe, first_line, is_guid, label, literal_key, request_literal, tokens
 
 LEVELS = {"literal": -1, "exact": 0, "tokens": 1, "partial": 2, "none": 3}
 NAMED = ("literal", "exact", "tokens")   # the request names this candidate
@@ -18,6 +18,7 @@ ROOT_SKIP_NAMES = {"system volume information", "recovery"}   # system folders d
 MODEL_PAGE = 20
 MODEL_PAGES = 5   # plus one deciding call when several pages each offer an answer
 MODEL_REQUEST_CHARS = 500
+_INSTALLER_SUFFIX = re.compile(r"(?i)(?:setup|install(?:er)?|uninstall(?:er)?|updat(?:e|er))(?:$|[._ -])")
 
 
 def safe_text(text: str, limit: int = 80) -> str:
@@ -48,8 +49,13 @@ class Candidate:
         return self.kind != "msix"
 
     def view(self) -> dict:
-        return {"id": self.cid, "name": safe_text(self.name), "publisher": safe_text(self.publisher, 60),
+        item = {"id": self.cid, "name": safe_text(self.name), "publisher": safe_text(self.publisher, 60),
                 "type": self.kind}
+        if self.kind == "portable" and self.exe:
+            # The PE ProductName can be generic or shared by multiple portable copies. Keep the bounded path
+            # visible to the identifying model so a request naming an enclosing folder can distinguish them.
+            item["path"] = safe_text(self.exe, 180)
+        return item
 
     def compact_names(self) -> set[str]:
         return {c for c in (compact(n) for n in self.names) if len(c) >= 3}
@@ -286,10 +292,48 @@ class Chooser(Protocol):
     def choose(self, request: str, options: list[dict]) -> str | None: ...
 
 
+def _downloaded_installer(cand: Candidate) -> bool:
+    """A setup executable in a portable scan area is a distribution file, not the installed app."""
+    if cand.kind != "portable" or not cand.exe:
+        return False
+    stem = name_of(cand.exe).rsplit(".", 1)[0]
+    return bool(_INSTALLER_SUFFIX.search(stem) or {"setup", "installer"} & tokens(cand.name))
+
+
+def _installer_explicitly_requested(cand: Candidate, request: str) -> bool:
+    if not cand.exe:
+        return False
+    asked = request_literal(request)
+    filename = name_of(cand.exe)
+    # PE ProductName often equals the installed app's display name. Matching
+    # that field here would turn "remove App" into a second, unreviewed primary
+    # deletion of a downloaded App Setup.exe. Explicit means the setup FILE
+    # itself was named, irrespective of what its version resource claims.
+    if literal_key(asked) == literal_key(filename):
+        return True
+    try:
+        return path_key(asked) == path_key(cand.exe)
+    except ValueError:
+        return False
+
+
 def identify(cands: list[Candidate], request: str, chooser: Chooser | None,
              on_model_call: Callable[[int, list[dict], str | None], None] | None = None,
              *, permit_model_call: Callable[[], bool] | None = None) -> tuple[list[Candidate], str]:
-    usable = [c for c in cands if c.actionable]
+    usable = [c for c in cands if c.actionable and
+              (not _downloaded_installer(c) or _installer_explicitly_requested(c, request))]
+    if not usable and any(c.actionable and _downloaded_installer(c) for c in cands):
+        return [], "installer_file_only"
+    # A user-area EXE can be the installed app's saved installer without a
+    # Setup/Install suffix. When an installation record matches the request at
+    # least as strongly, that EXE is residual evidence, never a second primary
+    # target. A more precise portable name can still win over a vague record.
+    installed_levels = [LEVELS[c.match] for c in usable
+                        if c.kind != "portable" and c.match in NAMED]
+    if installed_levels:
+        best_installed = min(installed_levels)
+        usable = [c for c in usable if c.kind != "portable" or
+                  LEVELS[c.match] < best_installed]
     # A name equal to the request as typed wins over names that only become equal after normalisation: a program
     # called `Harbor Viewer App` must not send a request for itself to the installed `Harbor Viewer`.
     for level in ("literal", "exact"):

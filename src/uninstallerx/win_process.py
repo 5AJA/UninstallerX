@@ -1,4 +1,4 @@
-# Copied unchanged from UninstallerX v1 (code/src/uninstallerx/vendor_process.py, commit 55f2d32). Windows only.
+"""Launch a vendor uninstaller in a Windows Job and report what was observed."""
 from __future__ import annotations
 
 import ctypes
@@ -25,6 +25,9 @@ PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 WAIT_OBJECT_0 = 0
 WAIT_TIMEOUT = 258
+TARGET_POLL_INTERVAL = 1.0
+TARGET_STABLE_AFTER_LAUNCHER = 5.0
+TARGET_STABLE_WITH_LAUNCHER = 10.0
 
 
 class StartupInfo(ctypes.Structure):
@@ -73,7 +76,7 @@ class AccountingInformation(ctypes.Structure):
 @dataclass(frozen=True)
 class VendorRun:
     exit_code: int | None
-    state: Literal["completed", "timed_out", "cancelled", "monitor_failed"] = "completed"
+    state: Literal["completed", "primary_removed", "timed_out", "cancelled", "monitor_failed"] = "completed"
     total_processes: int = 0
     active_processes: int = 0
     reason: str = ""
@@ -131,7 +134,8 @@ def _launch(kernel: ctypes.WinDLL, job: int, command: tuple[str, ...], cwd: Path
 
 
 def run_vendor(command: tuple[str, ...], *, cwd: Path, closing: Event,
-               on_event: Callable[..., None], timeout: float = 600) -> VendorRun:
+               on_event: Callable[..., None], target_removed: Callable[[], bool] | None = None,
+               timeout: float = 600) -> VendorRun:
     """Observe the approved command and its Windows job without terminating it."""
     if not command or not Path(command[0]).is_absolute():
         raise ValueError("The uninstaller executable path must be absolute.")
@@ -151,7 +155,8 @@ def run_vendor(command: tuple[str, ...], *, cwd: Path, closing: Event,
             return VendorRun(None, state="cancelled")
         kernel.CloseHandle(process.hThread)
         try:
-            return _wait_for_vendor(kernel, job, process, closing, on_event, deadline=time.monotonic() + timeout)
+            return _wait_for_vendor(kernel, job, process, closing, on_event,
+                                    deadline=time.monotonic() + timeout, target_removed=target_removed)
         finally:
             kernel.CloseHandle(process.hProcess)
     finally:
@@ -159,14 +164,19 @@ def run_vendor(command: tuple[str, ...], *, cwd: Path, closing: Event,
 
 
 def _wait_for_vendor(kernel: ctypes.WinDLL, job: int, process: ProcessInformation, closing: Event,
-                     on_event: Callable[..., None], *, deadline: float) -> VendorRun:
+                     on_event: Callable[..., None], *, deadline: float,
+                     target_removed: Callable[[], bool] | None = None) -> VendorRun:
     exit_code = None
     total, active = 1, 1
     accounting = AccountingInformation()
-    on_event("uninstaller_started", pid=process.dwProcessId)
-    try:
-        while True:
-            launcher_exited = False
+    launcher_notified = False
+    started = time.monotonic()
+    next_heartbeat = started
+    next_target_poll = started
+    target_absent_since = None
+    on_event("uninstaller_started", pid=process.dwProcessId, elapsed_s=0.0)
+    while True:
+        try:
             if exit_code is None:
                 state = kernel.WaitForSingleObject(process.hProcess, 0)
                 if state == WAIT_OBJECT_0:
@@ -174,23 +184,60 @@ def _wait_for_vendor(kernel: ctypes.WinDLL, job: int, process: ProcessInformatio
                     if not kernel.GetExitCodeProcess(process.hProcess, ctypes.byref(code)):
                         raise ctypes.WinError(ctypes.get_last_error())
                     exit_code = code.value
-                    launcher_exited = True
-                    on_event("uninstaller_launcher_exited", pid=process.dwProcessId, exit_code=exit_code)
                 elif state != WAIT_TIMEOUT:
                     raise ctypes.WinError(ctypes.get_last_error())
             if not kernel.QueryInformationJobObject(job, JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
                                                     ctypes.byref(accounting), ctypes.sizeof(accounting), None):
                 raise ctypes.WinError(ctypes.get_last_error())
             total, active = accounting.TotalProcesses, accounting.ActiveProcesses
-            if launcher_exited and active and total > 1:
-                on_event("uninstaller_waiting_for_children", active_processes=active)
-            if exit_code is not None and not active:
-                return VendorRun(exit_code, total_processes=total)
-            remaining = deadline - time.monotonic()
-            if closing.is_set():
-                return VendorRun(exit_code, "cancelled", total, active)
-            if remaining <= 0:
-                return VendorRun(exit_code, "timed_out", total, active)
-            closing.wait(min(0.2, remaining))
-    except OSError as exc:
-        return VendorRun(exit_code, "monitor_failed", total, active, str(exc))
+        except OSError as exc:
+            # Keep callback failures (for example, an unavailable audit log) outside this handler. Such a failure
+            # must stop the pipeline, rather than being mistaken for a Windows process-monitoring failure.
+            on_event("uninstaller_monitor_failed", active_processes=active,
+                     elapsed_s=round(time.monotonic() - started, 1))
+            return VendorRun(exit_code, "monitor_failed", total, active, str(exc))
+        if exit_code is not None and not launcher_notified:
+            on_event("uninstaller_launcher_exited", pid=process.dwProcessId, exit_code=exit_code,
+                     elapsed_s=round(time.monotonic() - started, 1))
+            launcher_notified = True
+        if exit_code is not None and not active:
+            on_event("uninstaller_job_empty", active_processes=0,
+                     elapsed_s=round(time.monotonic() - started, 1))
+            return VendorRun(exit_code, total_processes=total)
+        now = time.monotonic()
+        sampled_absent = False
+        if target_removed is not None and now >= next_target_poll:
+            # A disappeared target is independent of the Job's process count. Sample it at a bounded rate, then
+            # require it to remain absent across several checks before returning while vendor children still run.
+            absent = bool(target_removed())
+            now = time.monotonic()
+            next_target_poll = now + TARGET_POLL_INTERVAL
+            if absent:
+                sampled_absent = True
+                if target_absent_since is None:
+                    target_absent_since = now
+            else:
+                target_absent_since = None
+        if sampled_absent and target_absent_since is not None:
+            stable_for = now - target_absent_since
+            needed = TARGET_STABLE_AFTER_LAUNCHER if exit_code is not None else TARGET_STABLE_WITH_LAUNCHER
+            if stable_for >= needed:
+                on_event("uninstaller_primary_removed", launcher_exited=exit_code is not None,
+                         active_processes=active, total_processes=total,
+                         target_absent_s=round(stable_for, 1), elapsed_s=round(now - started, 1))
+                return VendorRun(exit_code, "primary_removed", total, active)
+        if now >= next_heartbeat:
+            on_event("uninstaller_waiting", launcher_exited=exit_code is not None,
+                     active_processes=active, total_processes=total,
+                     elapsed_s=round(now - started, 1))
+            next_heartbeat = now + 5.0
+        remaining = deadline - now
+        if closing.is_set():
+            on_event("uninstaller_cancelled", active_processes=active,
+                     elapsed_s=round(now - started, 1))
+            return VendorRun(exit_code, "cancelled", total, active)
+        if remaining <= 0:
+            on_event("uninstaller_timed_out", active_processes=active,
+                     elapsed_s=round(now - started, 1))
+            return VendorRun(exit_code, "timed_out", total, active)
+        closing.wait(min(0.2, remaining))

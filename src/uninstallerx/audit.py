@@ -8,14 +8,47 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 GENESIS = "0" * 64
 
 
+def report_body_sha256(report: dict) -> str:
+    """Bind a report to its final audit line without hashing that line's head.
+
+    The final audit head is only known after preparing the audit line, so these
+    two receipt fields are excluded. Every other report field is covered.
+    """
+    body = {key: value for key, value in report.items()
+            if key not in ("audit_head", "audit_finalized")}
+    encoded = json.dumps(body, ensure_ascii=True, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def unique_object(pairs: list[tuple[str, object]]) -> dict:
+    """Reject duplicate JSON keys in persisted audit and report records."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
 class AuditError(OSError):
     pass
+
+
+@dataclass(frozen=True)
+class PreparedAuditRecord:
+    """A final record whose exact hash can be stored before its disk write."""
+    seq: int
+    prev: str
+    line: str
+    head: str
 
 
 class AuditLog:
@@ -33,15 +66,21 @@ class AuditLog:
         except OSError as exc:
             raise AuditError(f"audit log could not be created exclusively: {exc}") from exc
 
-    def write(self, event: str, **fields) -> str:
+    def prepare(self, event: str, **fields) -> PreparedAuditRecord:
         if self.broken:
             raise AuditError("audit log is unavailable after an earlier write failure")
         record = {"seq": self.seq, "prev": self.head, "at": datetime.now(timezone.utc).isoformat(),
                   **fields, "event": event, "job_id": self.job_id, "request_id": self.job_id}
         line = json.dumps(record, ensure_ascii=True, sort_keys=True)
+        return PreparedAuditRecord(self.seq, self.head, line,
+                                   hashlib.sha256(line.encode("utf-8")).hexdigest())
+
+    def commit(self, prepared: PreparedAuditRecord) -> str:
+        if self.broken or prepared.seq != self.seq or prepared.prev != self.head:
+            raise AuditError("prepared audit record no longer matches the audit chain")
         try:
             with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
+                fh.write(prepared.line + "\n")
                 fh.flush()
                 os.fsync(fh.fileno())
         except OSError as exc:
@@ -50,25 +89,33 @@ class AuditLog:
             # safely describe the file, so no later line may claim a good chain.
             self.broken = True
             raise AuditError(f"audit write failed: {exc}") from exc
-        self.head = hashlib.sha256(line.encode("utf-8")).hexdigest()
+        self.head = prepared.head
         self.seq += 1
         return self.head
 
+    def write(self, event: str, **fields) -> str:
+        return self.commit(self.prepare(event, **fields))
 
-def verify(path: Path) -> tuple[bool, str]:
-    """Recompute the chain. Returns (intact, head)."""
+
+def verify_text(contents: str) -> tuple[bool, str]:
+    """Recompute one captured audit snapshot. Returns (intact, head)."""
     head = GENESIS
-    lines = path.read_text(encoding="utf-8").split("\n")   # not splitlines(): it also breaks on U+2028 and others
+    lines = contents.split("\n")   # not splitlines(): it also breaks on U+2028 and others
     if lines and lines[-1] == "":
         lines.pop()
     if not lines:
         return False, head
     for i, line in enumerate(lines):
         try:
-            record = json.loads(line)
+            record = json.loads(line, object_pairs_hook=unique_object)
         except ValueError:
             return False, head
         if not isinstance(record, dict) or record.get("seq") != i or record.get("prev") != head:
             return False, head
         head = hashlib.sha256(line.encode("utf-8")).hexdigest()
     return True, head
+
+
+def verify(path: Path) -> tuple[bool, str]:
+    """Recompute the chain from one file read. Returns (intact, head)."""
+    return verify_text(path.read_text(encoding="utf-8"))

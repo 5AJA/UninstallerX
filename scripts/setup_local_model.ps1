@@ -1,5 +1,5 @@
 # Download the pinned llama.cpp runtime and model named in docs/model-manifest.json and verify their SHA-256.
-# Windows PowerShell. Not yet run (written 2026-11-29 in WSL); verify on Windows before relying on it.
+# Windows PowerShell. Reruns verify cached downloads against the pinned SHA-256 hashes.
 param()
 
 $ErrorActionPreference = 'Stop'

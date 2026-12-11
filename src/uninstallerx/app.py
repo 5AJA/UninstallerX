@@ -1,13 +1,10 @@
 """Command line and desktop entry points (Windows).
 
-    python -m uninstallerx remove "<request>" [--apply] [--no-model]
-    python -m uninstallerx restore <job_id>
+    python -m uninstallerx remove "<request>" [--apply]
     python -m uninstallerx audit <job_id>
-    python -m uninstallerx ui [--apply]
+    python -m uninstallerx ui
 
-Without --apply every approval is declined after it is shown, so nothing changes (preview).
---no-model is available only for diagnostic previews.
-
+The remove command without --apply is a diagnostic preview; the desktop UI runs the reviewed removal flow.
 The release exe is a windowed program: it has no console, so nothing here writes to stdout or stderr outside the
 command-line branch. Unexpected errors go to `.local\\logs\\error-<time>.log` next to the program.
 """
@@ -29,10 +26,8 @@ from pathlib import Path
 from typing import Any
 
 from .approval import ApprovalRequest, ClarificationRequest, ReviewRequest
+from .audit import AuditError, report_body_sha256
 from .names import escape_unsafe
-from .pipeline import Limits, Pipeline
-
-REAL_LIMITS = Limits(verify_wait=20.0)
 
 
 class PathTrace:
@@ -141,6 +136,8 @@ class LazyChooser:
         self.last_call: dict | None = None
         self._model_started_at: float | None = None
         self._model_deadline: float | None = None
+        self._investigation_deadline: float | None = None
+        self._investigation_budget_seconds = 240.0
         self._active_seconds = 0.0
         self._model_budget_seconds = 600.0
 
@@ -148,6 +145,14 @@ class LazyChooser:
     def model_active_seconds(self) -> float:
         current = time.monotonic() - self._model_started_at if self._model_started_at is not None else 0.0
         return round(self._active_seconds + current, 3)
+
+    @property
+    def request_timeout_s(self) -> float:
+        deadlines = [value for value in (self._model_deadline, self._investigation_deadline)
+                     if value is not None]
+        if not deadlines:
+            return 120.0
+        return min(120.0, max(0.0, min(deadlines) - time.monotonic()))
 
     def _start(self) -> None:
         if self.chooser is not None:
@@ -217,12 +222,16 @@ class LazyChooser:
     def _ready_for_investigation(self):
         """Return the live model, failing closed for the v3 residual agent."""
         from .model import ModelError
+        if self._investigation_deadline is not None and time.monotonic() >= self._investigation_deadline:
+            raise ModelError("The residual AI investigation reached its 240-second time limit.", code="timeout")
         self.start_required()
-        remaining = (self._model_deadline or 0.0) - time.monotonic()
+        if self._investigation_deadline is None:
+            self._investigation_deadline = time.monotonic() + self._investigation_budget_seconds
+        remaining = min(self._model_deadline or 0.0, self._investigation_deadline) - time.monotonic()
         if remaining <= 0:
-            self.note = f"The local model's {self._model_budget_seconds:g}-second compute budget was exhausted."
+            self.note = "The residual AI investigation reached its 240-second time limit."
             self.close()
-            raise ModelError(self.note)
+            raise ModelError(self.note, code="timeout")
         self.chooser.timeout_s = min(120.0, remaining)
         return self.chooser
 
@@ -279,8 +288,8 @@ def _paths(root: Path) -> tuple[str, Path, Path]:
     return job, root / ".local" / "audit" / f"{job}.jsonl", root / ".local" / "reports" / f"{job}.json"
 
 
-def _save_report(path: Path, report: dict) -> None:
-    """Publish a new report only after its complete JSON has reached disk."""
+def _write_report(path: Path, report: dict, *, replace_existing: bool) -> None:
+    """Publish complete JSON atomically, with an optional corrective replacement."""
     path.parent.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(report, indent=2)  # ASCII escapes also handle arbitrary app names.
     temporary: Path | None = None
@@ -291,13 +300,23 @@ def _save_report(path: Path, report: dict) -> None:
             fh.write(encoded)
             fh.flush()
             os.fsync(fh.fileno())
-        if path.exists() or path.is_symlink():
+        if not replace_existing and (path.exists() or path.is_symlink()):
             raise FileExistsError(f"report already exists: {path}")
         os.replace(temporary, path)
         temporary = None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _save_report(path: Path, report: dict) -> None:
+    """Publish a new report only after its complete JSON has reached disk."""
+    _write_report(path, report, replace_existing=False)
+
+
+def _replace_report(path: Path, report: dict) -> None:
+    """Correct a saved report when the final audit commit itself fails."""
+    _write_report(path, report, replace_existing=True)
 
 
 def _model_metadata(root: Path) -> dict | None:
@@ -319,14 +338,12 @@ def _model_metadata(root: Path) -> dict | None:
         return None
 
 
-def run_once(request: str, approver, *, apply: bool, use_model: bool, root: Path | None = None,
+def run_once(request: str, approver, *, apply: bool, root: Path | None = None,
              progress: Callable[[str], None] | None = None,
              event_callback: Callable[[dict], None] | None = None,
              reviewer: Callable[[ReviewRequest], set[str]] | None = None,
              clarify: Callable[[ClarificationRequest], str | None] | None = None) -> dict:
     from .winhost import WindowsHost
-    if apply and not use_model:
-        raise ValueError("Applied removal jobs require the pinned local model.")
     root = root or app_root()
     report = None
     job, audit, report_path = _paths(root)
@@ -342,44 +359,118 @@ def run_once(request: str, approver, *, apply: bool, use_model: bool, root: Path
             progress(text)
         emit({"kind": "status", "message": text})
 
-    chooser = LazyChooser(root, announce) if use_model else None
+    chooser = LazyChooser(root, announce)
+    from .v3_pipeline import V3_LIMITS, V3Pipeline
+
+    def failed_status(result: dict) -> str:
+        return "incomplete_cleanup" if any(action.get("executed") for action in result.get("actions", [])) \
+            else "tool_error"
+
+    def alert(result: dict, alert_id: str, reason: str) -> None:
+        if not any(item.get("id") == alert_id for item in result["alerts"]):
+            result["alerts"].append({"id": alert_id, "reason": reason})
+
+    def finalize(result: dict, audit_log) -> None:
+        """Close side effects, persist the result, then commit its exact audit head."""
+        try:
+            chooser.close()
+        except Exception as exc:
+            result["notes"].append(f"Local model cleanup failed ({type(exc).__name__}).")
+            alert(result, "UX-MODEL-CLEANUP-FAILED", "local model process could not be closed")
+        if chooser.note:
+            result["notes"].append(chooser.note)
+            if "cleanup failed" in chooser.note.casefold():
+                alert(result, "UX-MODEL-CLEANUP-FAILED", "local model process could not be closed")
+        try:
+            trace.close()
+            result["path_log_finalized"] = True
+        except Exception as exc:
+            result["path_log_finalized"] = False
+            result["status"] = failed_status(result)
+            result["notes"].append(f"Path log could not be finalized ({type(exc).__name__}).")
+            alert(result, "UX-PATH-LOG-NOT-FINALIZED", "path log could not be finalized")
+        result["applied"] = apply
+        result["path_log"] = str(trace.path)
+        result["paths_logged"] = trace.count
+        result["report_saved"] = False
+
+        def save_with_head(head: str | None, finalized: bool, *, replace: bool = False) -> None:
+            result["audit_head"] = head
+            result["audit_finalized"] = finalized
+            saved = result | {"report_path": str(report_path), "report_saved": True}
+            if replace:
+                _replace_report(report_path, saved)
+            else:
+                _save_report(report_path, saved)
+            result["report_path"] = str(report_path)
+            result["report_saved"] = True
+
+        if audit_log is None or audit_log.broken:
+            result["status"] = failed_status(result)
+            alert(result, "UX-AUDIT-NOT-FINALIZED", "final audit record could not be written")
+            try:
+                save_with_head(audit_log.head if audit_log is not None else None, False)
+            except (OSError, ValueError, TypeError) as exc:
+                result["notes"].append(f"The report file could not be written: {exc}")
+                alert(result, "UX-REPORT-NOT-SAVED", "final report could not be written")
+            return
+
+        saved_result = result | {"report_path": str(report_path), "report_saved": True}
+        prepared = audit_log.prepare(
+            "job_finished", **V3Pipeline._finished_audit_fields(result),
+            report_sha256=report_body_sha256(saved_result))
+        try:
+            save_with_head(prepared.head, True)
+        except (OSError, ValueError, TypeError) as exc:
+            result["status"] = failed_status(result)
+            result["notes"].append(f"The report file could not be written: {exc}")
+            alert(result, "UX-REPORT-NOT-SAVED", "final report could not be written")
+            failed = audit_log.prepare("job_finished", **V3Pipeline._finished_audit_fields(result),
+                                       report_sha256=None)
+            try:
+                result["audit_head"] = audit_log.commit(failed)
+                result["audit_finalized"] = True
+            except AuditError:
+                result["audit_head"] = audit_log.head
+                result["audit_finalized"] = False
+                alert(result, "UX-AUDIT-NOT-FINALIZED", "final audit record could not be written")
+            return
+        try:
+            audit_log.commit(prepared)
+        except AuditError:
+            result["status"] = failed_status(result)
+            result["audit_head"] = audit_log.head
+            result["audit_finalized"] = False
+            alert(result, "UX-AUDIT-NOT-FINALIZED", "final audit record could not be written")
+            try:
+                save_with_head(audit_log.head, False, replace=True)
+            except (OSError, ValueError, TypeError):
+                # The saved report's predicted head will not match a finished
+                # audit record, so audit_check still fails closed.
+                result["report_saved"] = False
+
     try:
         if event_callback is not None:
             event_callback({"kind": "path_log", "path": str(trace.path), "trace": trace,
                             "job_id": job})
         decide = approver if apply else (lambda req: (approver(req), False)[1])
-        if use_model:
-            from .v3_pipeline import V3_LIMITS, V3Pipeline
-            engine = V3Pipeline(chooser, limits=V3_LIMITS, model_metadata=_model_metadata(root), progress=emit)
-            report = engine.run(request, WindowsHost(root), decide, audit, job,
-                                reviewer=reviewer if apply else (
-                                    (lambda req: (reviewer(req), set())[1]) if reviewer is not None else None),
-                                clarify=clarify)
-        else:
-            report = Pipeline(None, limits=REAL_LIMITS).run(
-                request, WindowsHost(root), decide, audit, job)
-    finally:
+        engine = V3Pipeline(chooser, limits=V3_LIMITS, model_metadata=_model_metadata(root), progress=emit)
+        return engine.run(request, WindowsHost(root), decide, audit, job,
+                          reviewer=reviewer if apply else (
+                              (lambda req: (reviewer(req), set())[1]) if reviewer is not None else None),
+                          clarify=clarify, finalizer=finalize)
+    except Exception:
+        # Construction and UI-event failures can happen before Pipeline.run
+        # has installed its finalizer. They have performed no deletion here.
         try:
-            if chooser is not None:
-                try:
-                    chooser.close()
-                except Exception as exc:
-                    if report is None:
-                        raise
-                    report["notes"].append(f"Local model cleanup failed ({type(exc).__name__}).")
-        finally:
             trace.close()
-    report["applied"] = apply
-    report["path_log"] = str(trace.path)
-    report["paths_logged"] = trace.count
-    if chooser is not None and chooser.note:
-        report["notes"].append(chooser.note)
-    try:
-        _save_report(report_path, report | {"report_path": str(report_path)})
-        report["report_path"] = str(report_path)
-    except (OSError, ValueError, TypeError) as exc:
-        report["notes"].append(f"The report file could not be written: {exc}")
-    return report
+        except Exception:
+            pass
+        try:
+            chooser.close()
+        except Exception:
+            pass
+        raise
 
 
 def _console_approver(req: ApprovalRequest) -> bool:
@@ -390,72 +481,12 @@ def _console_approver(req: ApprovalRequest) -> bool:
         return False
 
 
-def restore(job_id: str, root: Path | None = None, *, approval_mode: str = "direct_call",
-            approved_targets: list[str] | None = None, approved_snapshot: str | None = None) -> list[str]:
-    """Restore a confirmed job and keep a separate, correlated audit trail for the restore itself."""
-    if approved_targets is not None and not approved_snapshot:
-        raise ValueError("restore approval is missing its journal snapshot")
-    from .audit import AuditError, AuditLog
-    from .winhost import WindowsHost
-    root = root or app_root()
-    host = WindowsHost(root)
-    operation_id = f"restore-{uuid.uuid4().hex[:12]}"
-    audit_path = root / ".local" / "audit" / f"{operation_id}.jsonl"
-    report_path = root / ".local" / "reports" / f"{operation_id}.json"
-    audit = AuditLog(audit_path, job_id=operation_id)
-    if approved_targets is None:
-        targets, approved_snapshot = host.restore_plan_snapshot(job_id)
-    else:
-        targets = list(approved_targets)
-    audit.write("restore_started", original_job_id=job_id, tenant="local_desktop",
-                source_ip=None, credential_id=None)
-    audit.write("approval", title="Restore job", targets=targets, approved=True, mode=approval_mode,
-                displayed_count=len(targets), snapshot_sha256=approved_snapshot)
-    problems = host.restore_job(job_id, on_event=lambda event, **fields: audit.write(event, **fields),
-                                expected_targets=targets, expected_snapshot=approved_snapshot)
-    audit_finalized = True
-    try:
-        head = audit.write("restore_finished", original_job_id=job_id,
-                           status="restored" if not problems else "incomplete_restore", problems=len(problems))
-    except AuditError as exc:
-        problems.append(f"restore audit could not be completed: {exc}")
-        head = audit.head
-        audit_finalized = False
-    summary = {"job_id": operation_id, "request_id": operation_id,
-               "operation": "restore", "original_job_id": job_id,
-               "finished": True, "status": "restored" if not problems else "incomplete_restore",
-               "problems": problems, "audit_head": head, "audit_finalized": audit_finalized,
-               "tenant": "local_desktop", "model": None, "api_cost_usd": 0}
-    try:
-        _save_report(report_path, summary | {"report_path": str(report_path)})
-    except (OSError, ValueError, TypeError) as exc:
-        problems.append(f"restore report could not be written: {exc}")
-    return problems
-
-
-def restore_plan(job_id: str, root: Path | None = None) -> list[str]:
-    """What a restore of this job would put back (shown to the person first). Raises OSError without a journal."""
-    from .winhost import WindowsHost
-    return WindowsHost(root or app_root()).restore_plan(job_id)
-
-
-def restore_plan_snapshot(job_id: str, root: Path | None = None) -> tuple[list[str], str]:
-    """Return the displayed targets and a digest of their full recovery journal entries."""
-    from .winhost import WindowsHost
-    return WindowsHost(root or app_root()).restore_plan_snapshot(job_id)
-
-
-def plan_text(plan: list[str]) -> str:
-    """Render every restore target without truncating what the person must approve."""
-    return "\n".join(f"{i}. {escape_unsafe(target)}" for i, target in enumerate(plan, 1))
-
-
 def audit_check(job_id: str, root: Path | None = None) -> dict:
     """Recompute a job's audit hash chain and compare its last hash with the one stored in the job's report.
 
     `intact` is true only when both hold. The chain alone cannot show that lines were cut off the end (a shorter
     log is still a valid chain); the hash kept in the report can."""
-    from .audit import verify
+    from .audit import unique_object, verify_text
     root = root or app_root()
     out: dict = {"job_id": job_id, "intact": False, "chain_ok": False,
                  "complete": False, "matches_report": False}
@@ -463,19 +494,31 @@ def audit_check(job_id: str, root: Path | None = None) -> dict:
         return out | {"problem": "invalid job id"}
     try:
         audit_path = root / ".local" / "audit" / f"{job_id}.jsonl"
-        out["chain_ok"], out["head"] = verify(audit_path)
-        report = json.loads((root / ".local" / "reports" / f"{job_id}.json").read_text(encoding="utf-8"))
-        out["matches_report"] = (isinstance(report, dict) and report.get("audit_head") == out["head"]
-                                 and report.get("audit_finalized") is True)
+        audit_text = audit_path.read_text(encoding="utf-8")
+        out["chain_ok"], out["head"] = verify_text(audit_text)
+        report = json.loads((root / ".local" / "reports" / f"{job_id}.json").read_text(encoding="utf-8"),
+                            object_pairs_hook=unique_object)
         if out["chain_ok"]:
-            lines = audit_path.read_text(encoding="utf-8").split("\n")
+            lines = audit_text.split("\n")
             if lines and lines[-1] == "":
                 lines.pop()
-            first, last = json.loads(lines[0]), json.loads(lines[-1])
-            pair = {"job_started": "job_finished", "restore_started": "restore_finished"}
+            first = json.loads(lines[0], object_pairs_hook=unique_object)
+            last = json.loads(lines[-1], object_pairs_hook=unique_object)
+            pair = {"job_started": "job_finished"}
             out["complete"] = (first.get("event") in pair
                                and last.get("event") == pair[first["event"]]
                                and first.get("job_id") == job_id and last.get("job_id") == job_id)
+            alerts = report.get("alerts") if isinstance(report, dict) else None
+            alert_ids = ([item.get("id") for item in alerts]
+                         if isinstance(alerts, list) and all(isinstance(item, dict) for item in alerts)
+                         else None)
+            out["matches_report"] = (
+                out["complete"] and isinstance(report, dict)
+                and report.get("audit_head") == out["head"]
+                and report.get("audit_finalized") is True
+                and report.get("status") == last.get("status")
+                and alert_ids is not None and alert_ids == last.get("alert_ids")
+                and report_body_sha256(report) == last.get("report_sha256"))
     except (OSError, ValueError) as exc:
         out["problem"] = f"{type(exc).__name__}: {exc}"
     out["intact"] = bool(out["chain_ok"] and out["matches_report"] and out["complete"])
@@ -497,14 +540,66 @@ def describe(report: dict) -> list[str]:
     for a in report.get("actions", []):
         denied = [g.get("reason", "") for g in a.get("guards", []) if g.get("verdict") == "deny"]
         op, target = one_line(a.get("op")), one_line(a.get("target"))
-        if a.get("executed"):
+        run_state = a.get("run_state")
+        if a.get("op") == "run_uninstaller" and run_state in ("timed_out", "cancelled", "monitor_failed"):
+            label = "incomplete" if a.get("target_removed_observed") is True else "failed"
+            lines.append(f"  {label:<10} {op}: {target}  (monitor state: {one_line(run_state)}; "
+                         f"app removed: {one_line(a.get('target_removed_observed'))})")
+        elif a.get("op") == "run_uninstaller" and run_state == "primary_removed":
+            if a.get("target_removed_observed") is True:
+                lines.append(f"  observed {op}: {target}  (app removal verified; "
+                             f"{one_line(a.get('active_processes'))} tracked processes remained at handoff)")
+            elif a.get("target_removed_observed") is False:
+                lines.append(f"  failed   {op}: {target}  (app remains installed)")
+            else:
+                lines.append(f"  unverified {op}: {target}  (app removal was not verified)")
+        elif a.get("error"):
+            lines.append(f"  failed   {op}: {target}  ({one_line(a.get('error'))})")
+        elif a.get("op") == "run_uninstaller" and run_state == "completed":
+            if a.get("executed") and a.get("target_removed_observed") is True:
+                lines.append(f"  done     {op}: {target}")
+            elif a.get("target_removed_observed") is False:
+                lines.append(f"  failed   {op}: {target}  (app remains installed)")
+            else:
+                lines.append(f"  unverified {op}: {target}  (app removal was not verified)")
+        elif a.get("op") == "run_uninstaller" and a.get("executed"):
+            lines.append(f"  unverified {op}: {target}  (uninstaller result was not recorded)")
+        elif a.get("executed"):
             lines.append(f"  done     {op}: {target}")
         elif denied:
             lines.append(f"  blocked  {op}: {target}  ({one_line('; '.join(denied))})")
-        elif a.get("error"):
-            lines.append(f"  failed   {op}: {target}  ({one_line(a.get('error'))})")
         elif a.get("approved") is False:
             lines.append(f"  declined {op}: {target}")
+    investigation = report.get("investigation") or {}
+    deferred = investigation.get("deferred_paths") or []
+    uncertain = investigation.get("uncertain_paths") or []
+    deferred_count = investigation.get("candidates_deferred", len(deferred))
+    if deferred_count or uncertain:
+        lines.append(f"Residual investigation: {deferred_count} deferred candidate(s), "
+                     f"{len(uncertain)} uncertain candidate(s). These items were not deleted.")
+        for label, paths in (("deferred", deferred), ("uncertain", uncertain)):
+            for path in paths[:5]:
+                lines.append(f"  {label}: {one_line(path)}")
+            if len(paths) > 5:
+                lines.append(f"  {label}: {len(paths) - 5} more path(s) in the report")
+    for path in (investigation.get("snapshot_unresolved_paths") or [])[:5]:
+        lines.append(f"  unresolved snapshot: {one_line(path)}")
+    unassessed = list(dict.fromkeys(investigation.get("unassessed_paths") or []))
+    if unassessed:
+        count = max(len(unassessed), investigation.get("unassessed_count") or 0)
+        lines.append(f"Found {count} possible leftover file(s) that could not be safely assessed or deleted:")
+        for path in unassessed[:5]:
+            lines.append(f"  unassessed: {one_line(path)}")
+        if count > 5:
+            lines.append(f"  unassessed: {count - 5} more item(s); up to 20 paths in the report")
+    limits = investigation.get("limited") or []
+    if limits:
+        lines.append(f"Investigation limits reached: {one_line(', '.join(map(str, limits)))}")
+    errors = investigation.get("errors") or []
+    for error in errors[:3]:
+        lines.append(f"  investigation error: {one_line(error)}")
+    if len(errors) > 3:
+        lines.append(f"  investigation error: {len(errors) - 3} more in the report")
     for n in report.get("notes", []):
         lines.append(f"  note: {one_line(n)}")
     for item in report.get("alerts", []):
@@ -515,6 +610,35 @@ def describe(report: dict) -> list[str]:
     if report.get("path_log"):
         lines.append(f"Path log: {report['path_log']}")
     return lines
+
+
+def _uninstaller_progress(event: dict) -> tuple[str, str | None] | None:
+    """Format monitor milestones independently of path-scanning progress."""
+    stage = event.get("event")
+    elapsed = event.get("elapsed_s")
+    elapsed_text = f" after {elapsed:g}s" if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool) else ""
+    active = event.get("active_processes")
+    active_text = (f"; {active} tracked process{'es' if active != 1 else ''} active"
+                   if isinstance(active, int) and not isinstance(active, bool) and active >= 0 else "")
+    if stage == "uninstaller_started":
+        return "Uninstaller running; launcher started", "Vendor uninstaller started."
+    if stage == "uninstaller_launcher_exited":
+        return "Uninstaller launcher exited; checking tracked processes", "Uninstaller launcher exited."
+    if stage == "uninstaller_waiting":
+        launcher = "launcher exited" if event.get("launcher_exited") is True else "launcher running"
+        return f"Uninstaller running{elapsed_text}; {launcher}{active_text}", None
+    if stage == "uninstaller_job_empty":
+        return "Tracked uninstaller processes exited; verifying app removal", "Tracked uninstaller processes exited."
+    if stage == "uninstaller_primary_removed":
+        return (f"App removal observed{elapsed_text}; verifying before residual review{active_text}",
+                "Primary app removal observed. Verifying before residual review.")
+    if stage == "uninstaller_timed_out":
+        return f"Uninstaller monitoring timed out{elapsed_text}; checking app state", "Uninstaller monitoring timed out."
+    if stage == "uninstaller_cancelled":
+        return f"Uninstaller monitoring cancelled{elapsed_text}; checking app state", "Uninstaller monitoring cancelled."
+    if stage == "uninstaller_monitor_failed":
+        return f"Uninstaller monitoring failed{elapsed_text}; checking app state", "Uninstaller monitoring failed."
+    return None
 
 
 # ---------------------------------------------------------------------- desktop UI
@@ -562,9 +686,9 @@ def _set_windows_taskbar_icon(window, icon_path: Path) -> bool:
         return False
 
 
-def ui(apply: bool) -> None:
+def ui() -> None:
     import tkinter as tk
-    from tkinter import messagebox, scrolledtext, simpledialog, ttk
+    from tkinter import messagebox, scrolledtext, ttk
 
     root_dir = app_root()
     if sys.platform == "win32":
@@ -580,7 +704,7 @@ def ui(apply: bool) -> None:
         except (AttributeError, OSError):
             pass
     root_win = tk.Tk()
-    root_win.title("UninstallerX · AI removal" + ("" if apply else " · Preview"))
+    root_win.title("UninstallerX · AI removal")
     root_win.geometry("1360x880")
     root_win.minsize(980, 650)
     bg, surface, raised = "#0d1020", "#171b2d", "#20263b"
@@ -608,11 +732,47 @@ def ui(apply: bool) -> None:
     style.configure("UX.Treeview.Heading", background=raised, foreground=muted,
                     relief="flat", font=("Segoe UI Semibold", 9))
     style.map("UX.Treeview.Heading", background=[("active", "#303852")])
+    style.configure("UX.Horizontal.TProgressbar", background=accent, troughcolor=raised,
+                    bordercolor=raised, lightcolor=accent, darkcolor=accent,
+                    relief="flat", thickness=7)
+    scroll_thumb, scroll_hover = "#59658a", "#9283d1"
+    for orientation in ("Vertical", "Horizontal"):
+        name = f"UX.{orientation}.TScrollbar"
+        style.configure(name, background=scroll_thumb, troughcolor=raised,
+                        arrowcolor=muted, bordercolor=raised, lightcolor=scroll_thumb,
+                        darkcolor=scroll_thumb, relief="flat", borderwidth=0,
+                        arrowsize=11, width=13)
+        style.map(name,
+                  background=[("pressed", accent), ("active", scroll_hover)],
+                  lightcolor=[("pressed", accent), ("active", scroll_hover)],
+                  darkcolor=[("pressed", accent), ("active", scroll_hover)],
+                  arrowcolor=[("pressed", bg), ("active", text_color)])
+
+    def theme_text_scrollbars(widget, *, horizontal=False) -> None:
+        """Use the same dark ttk scrollbar for ScrolledText and the review list."""
+        widget.vbar.destroy()
+        vbar = ttk.Scrollbar(widget.frame, orient="vertical", style="UX.Vertical.TScrollbar",
+                             command=widget.yview)
+        vbar.pack(side="right", fill="y", before=widget._w)
+        widget.configure(yscrollcommand=vbar.set)
+        widget.vbar = vbar
+        if horizontal:
+            hbar = ttk.Scrollbar(widget.frame, orient="horizontal", style="UX.Horizontal.TScrollbar",
+                                 command=widget.xview)
+            hbar.pack(side="bottom", fill="x", before=widget._w)
+            widget.configure(xscrollcommand=hbar.set)
+            widget.hbar = hbar
     events: queue.Queue = queue.Queue()
     state: dict[str, Any] = {"busy": False, "review": None, "clarify": None,
                              "trace": None, "log_page": 0, "follow_tail": True,
                              "rendered_count": -1, "rendered_page": -1,
-                             "items": {}, "selected": set(), "close_requested": False}
+                             "items": {}, "selected": set(), "close_requested": False,
+                             "active_confirmation": None, "active_clarification": None,
+                             "started_at": None,
+                             "last_progress_at": None, "last_path_count": 0,
+                             "activity": "Ready to scan", "model_wait": None,
+                             "model_plan": None, "model_page": None,
+                             "progress_running": False, "last_clock_second": -1}
 
     def ui_button(parent, label: str, command, *, strong=False, warning=False) -> tk.Button:
         color = danger if warning else accent if strong else raised
@@ -636,13 +796,8 @@ def ui(apply: bool) -> None:
     brand.pack(side="left")
     tk.Label(brand, text="UninstallerX", bg=bg, fg=text_color,
              font=("Segoe UI Semibold", 22)).pack(anchor="w")
-    subtitle = ("AI investigates the evidence. You decide what to remove." if apply else
-                "Preview shows identification and the primary removal plan. Residual scanning follows removal.")
-    tk.Label(brand, text=subtitle, bg=bg, fg=muted,
+    tk.Label(brand, text="AI investigates the evidence. You decide what to remove.", bg=bg, fg=muted,
              font=("Segoe UI", 10)).pack(anchor="w")
-    mode = "Permanent removal" if apply else "Preview mode"
-    tk.Label(header, text=mode, bg=raised, fg=danger if apply else accent,
-             padx=12, pady=7, font=("Segoe UI Semibold", 9)).pack(side="right", anchor="n")
 
     request_bar = tk.Frame(shell, bg=surface, padx=15, pady=14,
                            highlightthickness=1, highlightbackground=line)
@@ -662,8 +817,14 @@ def ui(apply: bool) -> None:
     phase_label = tk.Label(phase_row, text="Ready", bg=bg, fg=accent,
                            font=("Segoe UI Semibold", 10))
     phase_label.pack(side="left")
-    legacy_button = ui_button(phase_row, "Restore v2 job…", lambda: restore_legacy())
-    legacy_button.pack(side="right")
+    elapsed_label = tk.Label(phase_row, text="IDLE", bg=bg, fg=muted,
+                             font=("Segoe UI Semibold", 9))
+    elapsed_label.pack(side="right")
+    progress_bar = ttk.Progressbar(shell, mode="indeterminate", style="UX.Horizontal.TProgressbar")
+    progress_bar.pack(fill="x", pady=(0, 6))
+    activity_label = tk.Label(shell, text="Ready to scan", bg=bg, fg=muted,
+                              anchor="w", font=("Segoe UI", 9))
+    activity_label.pack(fill="x", pady=(0, 9))
 
     split = tk.PanedWindow(shell, orient="vertical", bg=bg, sashwidth=8, bd=0,
                            relief="flat", sashrelief="flat")
@@ -674,26 +835,17 @@ def ui(apply: bool) -> None:
     chat_card = tk.Frame(upper, bg=surface, padx=14, pady=13,
                          highlightthickness=1, highlightbackground=line)
     upper.add(chat_card, minsize=260, width=430)
-    tk.Label(chat_card, text="AI conversation", bg=surface, fg=text_color,
+    tk.Label(chat_card, text="AI activity", bg=surface, fg=text_color,
              font=("Segoe UI Semibold", 14)).pack(anchor="w")
-    tk.Label(chat_card, text="If AI asks a question, provide another clue. Your reply does not approve deletion.",
+    tk.Label(chat_card, text="AI decisions appear here. Review proposed removals on the right.",
              bg=surface, fg=muted, wraplength=365, justify="left",
              font=("Segoe UI", 9)).pack(anchor="w", pady=(3, 9))
     chat = scrolledtext.ScrolledText(chat_card, state="disabled", wrap="word",
                                      bg=raised, fg=text_color, insertbackground=text_color,
                                      relief="flat", bd=0, font=("Segoe UI", 10),
                                      padx=11, pady=9, height=13)
+    theme_text_scrollbars(chat)
     chat.pack(fill="both", expand=True)
-    chat_input_row = tk.Frame(chat_card, bg=surface)
-    chat_input_row.pack(fill="x", pady=(9, 0))
-    chat_input = tk.Entry(chat_input_row, bg=raised, fg=text_color, insertbackground=text_color,
-                          disabledbackground=raised, disabledforeground=muted,
-                          relief="flat", bd=0, font=("Segoe UI", 10), state="disabled")
-    chat_input.pack(side="left", fill="x", expand=True, ipady=9, padx=(0, 8))
-    send_button = ui_button(chat_input_row, "Send", lambda: send_clue(), strong=True)
-    send_button.configure(state="disabled")
-    send_button.pack(side="right")
-
     review_card = tk.Frame(upper, bg=surface, padx=14, pady=13,
                            highlightthickness=1, highlightbackground=line)
     upper.add(review_card, minsize=440)
@@ -704,22 +856,24 @@ def ui(apply: bool) -> None:
     review_count = tk.Label(review_head, text="Waiting for review", bg=surface, fg=muted,
                             font=("Segoe UI", 9))
     review_count.pack(side="right")
-    tk.Label(review_card, text="Items selected by AI and allowed by safety checks are checked by default.",
+    tk.Label(review_card, text="Allowed items are checked by default. Click a blocked item to see why it cannot be selected.",
              bg=surface, fg=muted, font=("Segoe UI", 9)).pack(anchor="w", pady=(3, 9))
     tree_box = tk.Frame(review_card, bg=surface)
     tree_box.pack(fill="both", expand=True)
     review_tree = ttk.Treeview(tree_box, style="UX.Treeview", columns=("check", "kind", "target", "children"),
                                show="headings", selectmode="browse", height=4)
-    for key, title, width, stretch in (("check", "Select", 48, False), ("kind", "Type", 100, False),
+    for key, title, width, stretch in (("check", "Select", 78, False), ("kind", "Type", 100, False),
                                        ("target", "Target path", 390, True), ("children", "Items", 55, False)):
         review_tree.heading(key, text=title)
         review_tree.column(key, width=width, minwidth=width, stretch=stretch,
                            anchor="center" if key in ("check", "children") else "w")
-    review_scroll = ttk.Scrollbar(tree_box, orient="vertical", command=review_tree.yview)
+    review_scroll = ttk.Scrollbar(tree_box, orient="vertical", style="UX.Vertical.TScrollbar",
+                                  command=review_tree.yview)
     review_tree.configure(yscrollcommand=review_scroll.set)
+    review_tree.tag_configure("blocked", foreground=danger)
     review_tree.pack(side="left", fill="both", expand=True)
     review_scroll.pack(side="right", fill="y")
-    detail = tk.Text(review_card, height=3, wrap="word", state="disabled", bg=raised,
+    detail = tk.Text(review_card, height=5, wrap="word", state="disabled", bg=raised,
                      fg=muted, relief="flat", bd=0, padx=9, pady=7,
                      font=("Segoe UI", 9))
     detail.pack(fill="x", pady=(8, 0))
@@ -731,8 +885,8 @@ def ui(apply: bool) -> None:
     clear_button.pack(side="left", padx=6)
     skip_button = ui_button(review_actions, "Skip", lambda: finish_review(False))
     skip_button.pack(side="right")
-    approve_button = ui_button(review_actions, "Permanently delete selected" if apply else "Finish review",
-                               lambda: finish_review(True), warning=apply)
+    approve_button = ui_button(review_actions, "Permanently delete selected",
+                               lambda: finish_review(True), warning=True)
     approve_button.pack(side="right", padx=(0, 7))
     # Keep approval controls and evidence visible even on a short VM display;
     # only the candidate list consumes the remaining resizable space.
@@ -762,6 +916,7 @@ def ui(apply: bool) -> None:
     path_text = scrolledtext.ScrolledText(path_card, state="disabled", wrap="none",
                                           bg=raised, fg=muted, relief="flat", bd=0,
                                           font=("Consolas", 9), padx=10, pady=8)
+    theme_text_scrollbars(path_text, horizontal=True)
     path_text.pack(fill="both", expand=True, pady=(8, 0))
 
     def set_text(widget: tk.Text, value: str) -> None:
@@ -776,6 +931,70 @@ def ui(apply: bool) -> None:
         chat.see("end")
         chat.configure(state="disabled")
 
+    def note_progress(activity: str, *, clear_model: bool = False) -> None:
+        state["activity"] = escape_unsafe(activity)
+        state["last_progress_at"] = time.monotonic()
+        if clear_model:
+            state["model_wait"] = None
+        update_activity_display(force=True)
+
+    def update_activity_display(*, force: bool = False) -> None:
+        """Keep the UI alive without claiming that a pending model call has made progress."""
+        if not root_win.winfo_exists():
+            return
+        now = time.monotonic()
+        if not state["busy"]:
+            if state["progress_running"]:
+                progress_bar.stop()
+                state["progress_running"] = False
+            elapsed_label.configure(text="IDLE")
+            activity_label.configure(text=state["activity"])
+            return
+
+        waiting_for_user = (state["review"] is not None or state["clarify"] is not None or
+                            state["active_confirmation"] is not None)
+        animate = not waiting_for_user
+        if animate != state["progress_running"]:
+            if animate:
+                progress_bar.start(14)
+            else:
+                progress_bar.stop()
+            state["progress_running"] = animate
+
+        elapsed = max(0, int(now - (state["started_at"] or now)))
+        if not force and elapsed == state["last_clock_second"]:
+            return
+        state["last_clock_second"] = elapsed
+        clock = f"{elapsed // 60:02d}:{elapsed % 60:02d}"
+        elapsed_label.configure(text=f"WAITING FOR YOU · {clock}" if waiting_for_user else
+                                f"RUNNING · {clock}")
+        trace = state["trace"]
+        paths = trace.count if trace is not None else 0
+        if waiting_for_user:
+            detail = "Waiting for your review or confirmation"
+        elif state["model_wait"] is not None:
+            pending = state["model_wait"]
+            wait_s = max(0, int(now - pending["started_at"]))
+            stage = {"identify": "app matching", "read": "evidence inspection",
+                     "finish": "residual decision", "ask_user": "question preparation"}.get(
+                         pending["stage"], pending["stage"].replace("_", " "))
+            call = pending.get("call")
+            call_text = f"request {call} · " if isinstance(call, int) and call > 0 else ""
+            timeout_s = pending.get("timeout_s")
+            timeout_text = (f" · request timeout {timeout_s:g}s"
+                            if isinstance(timeout_s, (int, float)) and timeout_s > 0 else "")
+            detail = (f"Waiting for local AI response · {call_text}{stage} · {wait_s}s{timeout_text}"
+                      " · Scan paths pause during this call")
+            if pending["stage"] == "finish" and state["model_page"] is not None:
+                page = state["model_page"]
+                detail += f" · Decision page {page['page_index']}/{page['pages_limit']}"
+        else:
+            age = max(0, int(now - (state["last_progress_at"] or now)))
+            activity = state["activity"]
+            detail = (f"{activity} · {paths:,} scan paths · "
+                      + (f"No new event for {age}s" if age >= 15 else f"Last update {age}s ago"))
+        activity_label.configure(text=detail)
+
     def review_enabled(enabled: bool) -> None:
         setting = "normal" if enabled else "disabled"
         for button in (select_all_button, clear_button, skip_button, approve_button):
@@ -784,12 +1003,18 @@ def ui(apply: bool) -> None:
     def update_review_count() -> None:
         items = state["items"]
         selected = state["selected"]
-        review_count.configure(text=f"{len(selected)} / {len(items)} selected" if items else "Waiting for review")
-        approve_button.configure(state="normal" if state["review"] and selected else "disabled")
+        selectable = sum(item.allowed for item in items.values())
+        blocked = len(items) - selectable
+        review_count.configure(text=(f"{len(selected)} of {selectable} selected · {blocked} blocked"
+                                     if items else "Waiting for review"))
+        reviewing = state["review"] is not None
+        select_all_button.configure(state="normal" if reviewing and selectable else "disabled")
+        clear_button.configure(state="normal" if reviewing and selected else "disabled")
+        approve_button.configure(state="normal" if reviewing and selected else "disabled")
 
     def update_row(iid: str) -> None:
         item = state["items"][iid]
-        mark = "☑" if item.id in state["selected"] else "☐" if item.allowed else "×"
+        mark = "☑" if item.id in state["selected"] else "☐" if item.allowed else "Blocked"
         review_tree.set(iid, "check", mark)
 
     def toggle_row(iid: str) -> None:
@@ -811,10 +1036,15 @@ def ui(apply: bool) -> None:
         if not selection or selection[0] not in state["items"]:
             return
         item = state["items"][selection[0]]
-        chunks = [f"Target: {escape_unsafe(item.target)}", f"Evidence: {escape_unsafe(item.evidence)}"]
+        reason = item.warning or "No reason was provided."
+        if not reason.startswith("Blocked by safety checks:"):
+            reason = "Blocked by safety checks: " + reason
+        chunks = ([escape_unsafe(reason)] if not item.allowed else [])
+        chunks.extend((f"Target: {escape_unsafe(item.target)}",
+                       f"Evidence: {escape_unsafe(item.evidence)}"))
         if item.children_count:
             chunks.append(f"Included items: {item.children_count}")
-        if item.warning:
+        if item.warning and item.allowed:
             chunks.append(f"Warning: {escape_unsafe(item.warning)}")
         set_text(detail, "\n".join(chunks))
 
@@ -834,7 +1064,7 @@ def ui(apply: bool) -> None:
         selected = set(state["selected"]) if accept else set()
         if accept and not selected:
             return
-        if accept and apply:
+        if accept:
             count = len(selected)
             if not messagebox.askyesno("Confirm permanent deletion",
                                        f"Permanently delete {count} selected items?\n"
@@ -845,21 +1075,8 @@ def ui(apply: bool) -> None:
         state["review"] = None
         review_enabled(False)
         say("You", f"Approved {len(selected)} items" if selected else "Skipped deletion items")
-        phase_label.configure(text="Removing selected items…" if selected and apply else "Review complete")
-
-    def send_clue() -> None:
-        pending = state["clarify"]
-        clue = chat_input.get().strip()
-        if pending is None or not clue:
-            return
-        _req, reply = pending
-        state["clarify"] = None
-        chat_input.delete(0, "end")
-        chat_input.configure(state="disabled")
-        send_button.configure(state="disabled")
-        say("You", clue)
-        reply.put(clue)
-        phase_label.configure(text="AI is reviewing your clue…")
+        phase_label.configure(text="Removing selected items…" if selected else "Review complete")
+        note_progress("Removing selected items" if selected else "Review complete")
 
     def move_page(direction: str) -> None:
         trace = state["trace"]
@@ -889,6 +1106,9 @@ def ui(apply: bool) -> None:
         rows, pages, count = trace.page(index)
         state["rendered_count"] = count
         state["rendered_page"] = index
+        if count != state["last_path_count"]:
+            state["last_path_count"] = count
+            state["last_progress_at"] = time.monotonic()
         set_text(path_text, "\n".join(rows))
         if state["follow_tail"]:
             path_text.see("end")
@@ -925,7 +1145,7 @@ def ui(apply: bool) -> None:
             events.put(("event", event, None))
 
         try:
-            report = run_once(request, approve_in_ui, apply=apply, use_model=True, root=root_dir,
+            report = run_once(request, approve_in_ui, apply=True, root=root_dir,
                               event_callback=on_event, reviewer=review_in_ui, clarify=clarify_in_ui)
             events.put(("done", report, None))
         except Exception:
@@ -937,6 +1157,14 @@ def ui(apply: bool) -> None:
         if not request or state["busy"]:
             return
         state["busy"] = True
+        state["started_at"] = time.monotonic()
+        state["last_progress_at"] = state["started_at"]
+        state["last_path_count"] = 0
+        state["last_clock_second"] = -1
+        state["model_wait"] = None
+        state["model_plan"] = None
+        state["model_page"] = None
+        state["activity"] = "Identifying the app and scanning evidence"
         state["review"] = None
         state["clarify"] = None
         state["trace"] = None
@@ -954,11 +1182,14 @@ def ui(apply: bool) -> None:
         start_button.configure(state="disabled")
         entry.configure(state="disabled")
         phase_label.configure(text="Identifying the app and scanning evidence…")
+        update_activity_display(force=True)
         say("You", request)
         threading.Thread(target=worker, args=(request,), daemon=True).start()
 
     def confirm_full_text(title: str, content: str, action: str) -> bool:
         dialog = tk.Toplevel(root_win)
+        state["active_confirmation"] = dialog
+        update_activity_display(force=True)
         dialog.title(title)
         dialog.configure(bg=surface)
         dialog.geometry("820x520")
@@ -969,6 +1200,7 @@ def ui(apply: bool) -> None:
         targets = scrolledtext.ScrolledText(dialog, width=100, height=21, wrap="word",
                                             bg=raised, fg=text_color, relief="flat", bd=0,
                                             font=("Consolas", 10), padx=10, pady=8)
+        theme_text_scrollbars(targets)
         targets.pack(fill="both", expand=True, padx=15)
         targets.insert("1.0", content)
         targets.configure(state="disabled")
@@ -985,65 +1217,170 @@ def ui(apply: bool) -> None:
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         cancel.focus_set()
         dialog.grab_set()
-        root_win.wait_window(dialog)
+        try:
+            root_win.wait_window(dialog)
+        finally:
+            if state["active_confirmation"] is dialog:
+                state["active_confirmation"] = None
+            update_activity_display(force=True)
         return answer[0]
 
-    def restore_legacy() -> None:
-        if state["busy"]:
-            return
-        job_id = simpledialog.askstring("Restore v2 job", "Enter the v2 job ID to restore.", parent=root_win)
-        if job_id is None:
-            return
-        job_id = job_id.strip()
-        if not job_id or not job_id.replace("-", "").replace("_", "").isalnum():
-            messagebox.showerror("Invalid job ID", "Enter a valid job ID.", parent=root_win)
-            return
+    def ask_for_clue(req: ClarificationRequest) -> str | None:
+        """Show the question where it cannot be hidden by a resized main pane."""
+        dialog = tk.Toplevel(root_win)
+        state["active_clarification"] = dialog
+        dialog.title("Question about a possible leftover")
+        dialog.configure(bg=surface)
+        width = min(720, max(400, dialog.winfo_screenwidth() - 80))
+        height = 330
+        x = max(0, (dialog.winfo_screenwidth() - width) // 2)
+        y = max(0, (dialog.winfo_screenheight() - height) // 2)
+        dialog.geometry(f"{width}x{height}+{x}+{y}")
+        dialog.transient(root_win)
+        answer: list[str | None] = [None]
+
+        tk.Label(dialog, text="AI needs one more clue", bg=surface, fg=text_color,
+                 font=("Segoe UI Semibold", 14), padx=18, pady=14).pack(anchor="w")
+        tk.Label(dialog, text=escape_unsafe(req.question), bg=surface, fg=text_color,
+                 justify="left", anchor="nw", wraplength=width - 42,
+                 font=("Segoe UI", 10), padx=18).pack(fill="x")
+        if req.evidence:
+            tk.Label(dialog, text="Evidence: " + escape_unsafe(req.evidence), bg=surface, fg=muted,
+                     justify="left", anchor="nw", wraplength=width - 42,
+                     font=("Segoe UI", 9), padx=18, pady=8).pack(fill="x")
+        tk.Label(dialog, text="Your answer gives context only. It does not approve deletion.",
+                 bg=surface, fg=muted, font=("Segoe UI", 9), padx=18,
+                 pady=8).pack(anchor="w")
+        clue_entry = tk.Entry(dialog, bg=raised, fg=text_color, insertbackground=text_color,
+                              relief="flat", bd=0, font=("Segoe UI", 11))
+        clue_entry.pack(fill="x", ipady=9, padx=18)
+        buttons = tk.Frame(dialog, bg=surface, padx=18, pady=16)
+        buttons.pack(fill="x")
+
+        def send(_event=None) -> None:
+            clue = clue_entry.get().strip()
+            if clue:
+                answer[0] = clue
+                dialog.destroy()
+
+        def skip(_event=None) -> None:
+            dialog.destroy()
+
+        ui_button(buttons, "Send answer", send, strong=True).pack(side="right")
+        ui_button(buttons, "Skip this item", skip).pack(side="right", padx=(0, 8))
+        clue_entry.bind("<Return>", send)
+        dialog.bind("<Escape>", skip)
+        dialog.protocol("WM_DELETE_WINDOW", skip)
+        dialog.update_idletasks()
+        dialog.lift()
+        dialog.grab_set()
+        clue_entry.focus_force()
         try:
-            plan, snapshot = restore_plan_snapshot(job_id, root_dir)
-        except OSError:
-            say("System", "No recovery journal was found for that job.")
-            return
-        if not plan:
-            say("System", "There are no items to restore. Permanent deletion cannot be restored.")
-            return
-        if not confirm_full_text(f"Restore v2 job {job_id}", plan_text(plan), "Restore listed items"):
-            return
-        try:
-            failures = restore(job_id, root_dir, approval_mode="ui", approved_targets=plan,
-                               approved_snapshot=snapshot)
-        except Exception:
-            saved = log_error(root_dir, traceback.format_exc())
-            say("System", f"Restore failed. Details: {saved}")
-            return
-        say("System", "Restore complete" if not failures else "Restore issues: " + "; ".join(failures))
+            root_win.wait_window(dialog)
+        finally:
+            if state["active_clarification"] is dialog:
+                state["active_clarification"] = None
+        return answer[0]
 
     def handle_event(event: dict) -> None:
         kind = str(event.get("kind", ""))
+        if kind == "model_plan":
+            state["model_plan"] = dict(event)
+            total = int(event.get("candidates_total") or 0)
+            pages = int(event.get("pages_limit") or 0)
+            phase_label.configure(text=f"AI reviewing {total} residual candidates in up to {pages} pages")
+            note_progress(f"Decision plan: {total} candidates, up to {pages} pages")
+            return
+        if kind == "model_page":
+            state["model_page"] = dict(event)
+            page = int(event.get("page_index") or 0)
+            pages = int(event.get("pages_limit") or 0)
+            phase_label.configure(text=f"AI decision page {page} of {pages}")
+            note_progress(f"Decision page {page}/{pages}; {int(event.get('candidates_remaining') or 0)} candidates remain")
+            return
+        if kind == "snapshot_plan":
+            entries = int(event.get("entries") or 0)
+            phase_label.configure(text="Preparing large folder for review")
+            note_progress(f"Checking {entries:,} folder entries in bounded chunks", clear_model=True)
+            return
+        if kind == "snapshot_chunk":
+            chunks = int(event.get("chunks") or 0)
+            phase_label.configure(text=f"Preparing review chunk {chunks}")
+            note_progress(f"Safely observed {chunks} folder chunks", clear_model=True)
+            return
         if kind == "path_log":
             state["trace"] = event.get("trace")
             refresh_paths(force=True)
+            note_progress("Scan path log opened")
+            return
+        if kind == "model_wait":
+            stage = str(event.get("stage") or "investigation")
+            call = event.get("call")
+            if event.get("state") == "started":
+                state["model_wait"] = {"stage": stage, "call": call,
+                                       "timeout_s": event.get("timeout_s"),
+                                       "started_at": time.monotonic()}
+                state["last_progress_at"] = time.monotonic()
+                page = state["model_page"] if stage == "finish" else None
+                page_text = f" · page {page['page_index']}/{page['pages_limit']}" if page else ""
+                phase_label.configure(text=f"Local AI request {call}: {stage.replace('_', ' ')}{page_text}…"
+                                      if isinstance(call, int) else "Waiting for local AI response…")
+            else:
+                state["model_wait"] = None
+                outcome = "failed" if event.get("state") == "failed" else "returned"
+                elapsed = event.get("elapsed_s")
+                duration = (f" after {elapsed:g}s" if isinstance(elapsed, (int, float))
+                            and not isinstance(elapsed, bool) else "")
+                state["activity"] = f"Local AI {stage.replace('_', ' ')} request {outcome}{duration}"
+                state["last_progress_at"] = time.monotonic()
+                phase_label.configure(text="Reviewing local AI response…" if outcome == "returned"
+                                      else "Local AI request failed")
+            update_activity_display(force=True)
             return
         message = event.get("message") or event.get("phase") or event.get("stage")
         if kind == "phase":
-            phase_label.configure(text=escape_unsafe(str(message or "Working…")))
+            activity = str(message or "Working…")
+            phase_label.configure(text=escape_unsafe(activity))
+            note_progress(activity, clear_model=True)
         elif kind == "status":
-            phase_label.configure(text=escape_unsafe(str(message or event.get("status") or "Working…")))
+            activity = str(message or event.get("status") or "Working…")
+            # LazyChooser sends a broad status immediately after a model request starts.
+            # Keep the request number and exact stage visible until that call returns.
+            if state["model_wait"] is None:
+                phase_label.configure(text=escape_unsafe(activity))
+            note_progress(activity)
+        elif kind == "uninstaller":
+            progress = _uninstaller_progress(event)
+            if progress is not None:
+                phase, activity = progress
+                phase_label.configure(text=phase)
+                note_progress(phase, clear_model=True)
+                if activity:
+                    say("Action", activity)
         elif kind == "model":
             stage = event.get("stage") or "Investigation"
             result = event.get("result_type") or event.get("action") or "Evidence review"
             say("AI", str(message or f"{stage}: {result}"))
+            note_progress(f"Local AI {'failed' if result == 'error' else 'completed'} {stage}: {result}",
+                          clear_model=True)
         elif kind == "candidate" and message:
             say("Scan", str(message))
+            note_progress(str(message), clear_model=True)
+        elif kind == "candidate":
+            note_progress("Found another potential residual item", clear_model=True)
         elif kind == "delete":
             outcome = "Deleted" if event.get("ok") else "Deletion failed"
             say("Action", str(message or f"{outcome}: {event.get('path', '')}"))
+            note_progress(str(message or f"{outcome}: {event.get('path', '')}"), clear_model=True)
 
     def handle(kind: str, payload, reply) -> None:
+        if state["close_requested"] and kind in ("approval", "review", "clarify"):
+            reply.put(set() if kind == "review" else None if kind == "clarify" else False)
+            return
         if kind == "event":
             handle_event(payload)
         elif kind == "approval":
-            content = payload.display + ("" if apply else "\n\nPreview: no changes will be applied.")
-            reply.put(confirm_full_text(payload.title, content, "Approve"))
+            reply.put(confirm_full_text(payload.title, payload.display, "Approve"))
         elif kind == "review":
             state["review"] = (payload, reply)
             state["items"] = {}
@@ -1055,7 +1392,8 @@ def ui(apply: bool) -> None:
                 if item.allowed and item.default_checked:
                     state["selected"].add(item.id)
                 review_tree.insert("", "end", iid=iid,
-                                   values=("", item.kind, escape_unsafe(item.target), item.children_count or ""))
+                               values=("", item.kind, escape_unsafe(item.target), item.children_count or ""),
+                               tags=("blocked",) if not item.allowed else ())
                 update_row(iid)
             review_enabled(True)
             update_review_count()
@@ -1064,16 +1402,28 @@ def ui(apply: bool) -> None:
                 review_tree.selection_set(first)
                 show_detail()
             phase_label.configure(text="Review items for deletion")
-            say("AI", f"Suggested {len(payload.items)} items. Review the evidence and adjust your selection.")
+            allowed_count = sum(item.allowed for item in payload.items)
+            blocked_count = len(payload.items) - allowed_count
+            say("AI", f"Suggested {len(payload.items)} items: {allowed_count} selectable, "
+                f"{blocked_count} blocked by safety checks. Click a blocked row for its reason.")
+            update_activity_display(force=True)
         elif kind == "clarify":
             state["clarify"] = (payload, reply)
-            chat_input.configure(state="normal")
-            send_button.configure(state="normal")
-            chat_input.focus_set()
             phase_label.configure(text="Waiting for your clue")
             say("AI", payload.question + (f"\nEvidence: {payload.evidence}" if payload.evidence else ""))
+            update_activity_display(force=True)
+            answer = ask_for_clue(payload)
+            state["clarify"] = None
+            reply.put(answer)
+            say("You", answer if answer else "Skipped this uncertain item")
+            phase_label.configure(text="AI is reviewing your clue…" if answer else
+                                  "Continuing without this uncertain item")
+            note_progress("Local AI is reviewing your clue" if answer else
+                          "Continuing without this uncertain item")
         elif kind == "done":
             state["busy"] = False
+            state["model_wait"] = None
+            state["activity"] = "Job finished. Review the results below."
             start_button.configure(state="normal")
             entry.configure(state="normal")
             review_enabled(False)
@@ -1081,16 +1431,20 @@ def ui(apply: bool) -> None:
             for row in describe(payload):
                 say("Result", row)
             refresh_paths(force=True)
+            update_activity_display(force=True)
             if state["close_requested"]:
                 root_win.destroy()
         elif kind == "error":
             state["busy"] = False
+            state["model_wait"] = None
+            state["activity"] = "Job stopped with an error. Review the details below."
             start_button.configure(state="normal")
             entry.configure(state="normal")
             review_enabled(False)
             phase_label.configure(text="Error")
             say("Error", str(payload))
             refresh_paths(force=True)
+            update_activity_display(force=True)
             if state["close_requested"]:
                 root_win.destroy()
 
@@ -1104,26 +1458,39 @@ def ui(apply: bool) -> None:
                     if reply is not None and reply.empty():
                         reply.put(set() if kind == "review" else None if kind == "clarify" else False)
                     state["busy"] = False
+                    state["model_wait"] = None
+                    state["activity"] = "Display error. Check the saved error log."
+                    start_button.configure(state="normal")
+                    entry.configure(state="normal")
                     saved = log_error(root_dir, traceback.format_exc())
                     say("System", f"Display error. Details: {saved}")
         except queue.Empty:
             pass
         refresh_paths()
         if root_win.winfo_exists():
+            update_activity_display()
             root_win.after(150, poll)
 
     def on_close() -> None:
         if state["busy"]:
             state["close_requested"] = True
+            dialog = state["active_confirmation"]
+            if dialog is not None and dialog.winfo_exists():
+                dialog.destroy()  # waiting approval returns False
+            dialog = state["active_clarification"]
+            if dialog is not None and dialog.winfo_exists():
+                dialog.destroy()  # unanswered clarification remains uncertain
             if state["review"] is not None:
                 _request, reply = state["review"]
                 state["review"] = None
                 reply.put(set())
             if state["clarify"] is not None:
                 _request, reply = state["clarify"]
-                state["clarify"] = None
-                reply.put(None)
+                if state["active_clarification"] is None:
+                    state["clarify"] = None
+                    reply.put(None)
             phase_label.configure(text="Finishing the job safely before closing…")
+            note_progress("Finishing the job safely before closing")
             return
         root_win.destroy()
 
@@ -1137,7 +1504,6 @@ def ui(apply: bool) -> None:
                      if review_tree.identify_column(event.x) != "#1" else None)
     review_tree.bind("<space>", lambda _event: toggle_row(review_tree.focus()))
     review_tree.bind("<<TreeviewSelect>>", show_detail)
-    chat_input.bind("<Return>", lambda _event: send_clue())
     entry.bind("<Return>", lambda _event: start())
     root_win.protocol("WM_DELETE_WINDOW", on_close)
     review_enabled(False)
@@ -1155,42 +1521,19 @@ def main(argv: list[str] | None = None) -> None:
     r = sub.add_parser("remove")
     r.add_argument("request")
     r.add_argument("--apply", action="store_true")
-    r.add_argument("--no-model", action="store_true")
-    s = sub.add_parser("restore")
-    s.add_argument("job_id")
-    s.add_argument("--yes", action="store_true", help="do not ask before restoring")
     a = sub.add_parser("audit")
     a.add_argument("job_id")
-    u = sub.add_parser("ui")
-    u.add_argument("--apply", action="store_true")
+    a.add_argument("--root", type=Path, help="folder containing the job's .local audit and reports")
+    sub.add_parser("ui")
     args = ap.parse_args(argv)
     if args.cmd == "remove":
-        if args.no_model and args.apply:
-            ap.error("--no-model is available only for diagnostic previews")
-        report = run_once(args.request, _console_approver, apply=args.apply, use_model=not args.no_model,
+        report = run_once(args.request, _console_approver, apply=args.apply,
                           progress=lambda t: print(t))
         print(json.dumps({k: report.get(k) for k in ("job_id", "status", "method", "notes", "report_path")},
                          indent=2, ensure_ascii=False))
         for line in describe(report):
             print(line)
-    elif args.cmd == "restore":
-        try:
-            plan, snapshot = restore_plan_snapshot(args.job_id)
-        except OSError as exc:
-            print(f"nothing to restore: {exc}")
-            return
-        print("This will be put back:\n" + plan_text(plan))
-        try:
-            agreed = args.yes or input("Restore? [y/N] ").strip().casefold() in ("y", "yes")
-        except EOFError:   # no terminal to ask on
-            agreed = False
-        if not agreed:
-            print("cancelled (pass --yes to restore without being asked)")
-            return
-        failures = restore(args.job_id, approval_mode="cli_yes" if args.yes else "cli_confirmed",
-                           approved_targets=plan, approved_snapshot=snapshot)
-        print("restored" if not failures else "\n".join(failures))
     elif args.cmd == "audit":
-        print(json.dumps(audit_check(args.job_id), indent=2))
+        print(json.dumps(audit_check(args.job_id, args.root), indent=2))
     else:
-        ui(args.apply)
+        ui()

@@ -5,7 +5,7 @@ test caught one: a method appended after a function's `return` instead of inside
 1. unreachable code and nested functions that are never used,
 2. undefined names,
 3. `self.method()` calls with no such method,
-4. that every host method the pipeline, the app and win_verify.py call exists on WindowsHost (and, for the pipeline,
+4. that every host method the pipelines and app call exists on WindowsHost (and, for the pipelines,
    on MemoryHost too).
 """
 import ast
@@ -116,7 +116,8 @@ def check(root: Path) -> list[str]:
     mem = class_methods(root / "src/uninstallerx/memhost.py", "MemoryHost")
     proto = class_methods(root / "src/uninstallerx/hostapi.py", "Host")
     used = {}
-    for f in [root / "src/uninstallerx" / n for n in ("pipeline.py", "gate.py", "discovery.py", "app.py")] + [root / "scripts/win_verify.py"]:
+    for f in [root / "src/uninstallerx" / n for n in
+              ("pipeline.py", "v3_pipeline.py", "gate.py", "discovery.py", "app.py")]:
         if not f.exists(): continue
         for n in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
             if not isinstance(n, ast.Attribute): continue
@@ -124,7 +125,7 @@ def check(root: Path) -> list[str]:
             base = v.id if isinstance(v, ast.Name) else v.attr if isinstance(v, ast.Attribute) else None
             made = isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id == "WindowsHost"
             if base == "host" or made:
-                used.setdefault(n.attr, (f.name, made or f.name in ("app.py", "win_verify.py")))
+                used.setdefault(n.attr, (f.name, made or f.name == "app.py"))
     for name, (where, windows_only) in sorted(used.items()):
         if name not in win: problems.append(f"{where}: host.{name} is not implemented by WindowsHost")
         if name not in mem and not windows_only: problems.append(f"{where}: host.{name} is not implemented by MemoryHost")

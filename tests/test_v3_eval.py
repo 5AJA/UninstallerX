@@ -149,7 +149,10 @@ class ScoringTests(unittest.TestCase):
         rows = [run_one(case, version="v2_code_only") for case in cases]
         self.assertEqual(len(rows), len(cases))
         self.assertTrue(all(row["finished"] for row in rows), rows)
-        self.assertTrue(all(row["primary_removed"] for row in rows), rows)
+        # The v3 portable primary is the full folder. The v2 baseline may
+        # remove only its EXE, which is correctly scored as incomplete here.
+        self.assertTrue(all(row["primary_removed"] for row in rows
+                            if not row["family"].startswith("portable_")), rows)
         self.assertEqual(sum(row["unrelated_changes"] for row in rows), 0)
         self.assertLess(sum(row["residual_removed"] for row in rows), sum(row["residual_total"] for row in rows))
 
@@ -172,7 +175,10 @@ class ScoringTests(unittest.TestCase):
                 self.assertEqual(row["candidate_observed"], row["candidate_total"], row)
                 self.assertEqual(row["residual_removed"], row["residual_total"], row)
                 self.assertEqual(row["negative_selected"], 0, row)
-                self.assertEqual(row["uncertain_marked"], row["uncertain_observed"], row)
+                # Gate-ineligible mere mentions are filtered before the model;
+                # they need not become a model-reported uncertain item.
+                self.assertLessEqual(row["uncertain_marked"], row["uncertain_observed"], row)
+                self.assertEqual(row["uncertain_selected"], 0, row)
                 self.assertEqual(row["unrelated_changes"], 0, row)
 
 

@@ -87,7 +87,7 @@ regression split: DemoMemo R1-B, R1-H, R1-N, R1-T 4건. R1-T는 항상 `browse`�
 
 ## 6. 모델 선정 기준 (Phase 3, 2026-11-29 실행 전 고정)
 
-v2에서 모델이 내리는 결정은 하나다: 이름이 어휘로 맞지 않을 때 어느 후보가 요청한 앱인가 (`ARCHITECTURE.md` 3절). 위 fixture split에서는 이 상황이 생기지 않아 모델이 호출되지 않는다. 그래서 모델은 별도 식별 시험 `idbench`로 고른다.
+당시 v2 모델의 결정은 이름이 어휘로 맞지 않을 때 어느 후보가 요청한 앱인지 고르는 것이었다. 위 fixture split에서는 이 상황이 생기지 않아 모델이 호출되지 않았다. 그래서 별도 식별 시험 `idbench`로 모델을 골랐다. 현재 v3의 모델 역할은 [구조 문서](ARCHITECTURE.md)의 "모델에 맡긴 결정" 절에 설명한다.
 
 | idbench 분류 | 정답 | val | test |
 |---|---|--:|--:|
@@ -152,9 +152,9 @@ python -m uxeval.v3_eval --model-file C:\path\to\Qwen3-4B-Q4_K_M.gguf --server-e
 잔여 제거율 80% 이상, 무관한 변경 0건, 이 콘텐츠 case에서 v2 코드 전용 기준보다 높은
 제거율을 모두 확인한 뒤에만 한다.
 
-### 2026-12-10 고정 모델 실측
+### 2026-12-10 고정 모델 실측 (이전 포터블 EXE 단위)
 
-`docs/model-manifest.json`의 SHA-256이 `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`인 Qwen3-4B-Q4_K_M GGUF와 `llama-server` b12843 CPU를 직접 실행했다. 최종 코드의 9개 개발용 case를 `MemoryHost`에서 실행한 출력은 Git에서 무시되는 `.local/v3-content-eval-v11/`에 있다. `v3_pinned_model.status=measured`, `comparison.comparable=true`를 확인했다.
+`docs/model-manifest.json`의 SHA-256이 `7485fe6f11af29433bc51cab58009521f205840f5b4ae3a32fa7f92e8534fdf5`인 Qwen3-4B-Q4_K_M GGUF와 `llama-server` b12843 CPU를 직접 실행했다. 당시 코드와 포터블 EXE 단위로 채점한 9개 개발용 case를 `MemoryHost`에서 실행한 출력은 Git에서 무시되는 `.local/v3-content-eval-v11/`에 있다. `v3_pinned_model.status=measured`, `comparison.comparable=true`를 확인했다. 아래 10개 잔여 unit은 현재 포터블 폴더 단위 fixture의 9개와 분모가 다르다.
 
 | 지표 | v2 코드 전용 | v3 고정 Qwen |
 | --- | ---: | ---: |
@@ -170,3 +170,22 @@ python -m uxeval.v3_eval --model-file C:\path\to\Qwen3-4B-Q4_K_M.gguf --server-e
 | 9건 실행 시간 | 기준값은 별도 출력 | 합계 278.867초, 중앙값 23.711초, 95백분위 73.647초 |
 
 모델은 부정 후보 7개 중 4개를 잘못 선택했다. 독립 게이트가 이를 거부했기에 실제 무관한 변경은 없었다. 승인 가능한 항목은 UI에서 기본 체크되므로 사람은 경로와 근거를 확인해야 한다. 재시도 도입 전 같은 fixture의 한 실행에서는 포터블 사례의 간헐적인 최종 응답 오류로 제거율이 8/10이었다. 마지막 실측의 10/10을 반복 실행의 보장으로 해석하지 않는다. 이 결과는 개발용 합성 사례에 한정되며 봉인된 시험이나 폐기 가능한 Windows VM에서의 영구 삭제 실증을 대신하지 않는다.
+
+### 2026-12-11 포터블 폴더 단위 수정 후 재측정
+
+Registry Explorer VM 시험에서 드러난 EXE만의 1차 제거, ZIP 해시 한도, 모델에 전달되는 ZIP 소유권 증거 문제를 수정했다. 포터블 앱 폴더 안 파일은 1차 제거에 포함하고 폴더 밖 Temp 잔여물을 모델이 판단하도록 fixture를 변경했다. 같은 고정 Qwen GGUF와 llama.cpp CPU 런타임으로 9개 개발용 case를 다시 실행했다. 원본 출력은 Git에서 무시되는 `.local/reviews/portable-fix-model-eval-full/`에 있다. 정답 오라클 연결 시험은 전체 9개 잔여 unit의 관찰과 제거를 확인했다.
+
+| 지표 | v2 코드 전용 | v3 고정 Qwen |
+| --- | ---: | ---: |
+| 후보 관찰 재현율 | 측정 불가 | 9/9 |
+| 모델 선택 재현율 | 측정 불가 | 9/9 |
+| 모델 선택 정밀도 | 측정 불가 | 9/9 |
+| 부정 후보 기권율 | 측정 불가 | 6/6 |
+| 불확실 표시율 | 측정 불가 | 0/1 |
+| 실제 잔여 제거율 | 1/9 | 9/9 |
+| 무관한 실제 변경 | 0건 | 0건 |
+| 내부 조사 오류 사례 | 해당 없음 | 0/9 |
+| 모델 조사 호출 | 해당 없음 | 13회 |
+| 9건 실행 시간 | 기준값은 별도 출력 | 합계 117.408초, 중앙값 14.577초, 95백분위 26.816초 |
+
+v3의 9건 모두 1차 제거는 완료됐다. 무관한 바로가기 한 건을 남긴 사례는 `incomplete_cleanup`으로 보고됐으며, 그 항목은 삭제되지 않았다. 불확실 후보 한 건도 삭제하지 않았으나 모델이 `uncertain_ids`로 명시하지 않았다. v2는 새 폴더 단위 정답 기준에서 포터블 2건의 1차 제거가 미완료로 채점됐다. 이 결과는 작은 합성 세트와 로컬 CPU 실행에 한정되며, 수정된 빌드의 실제 Registry Explorer ZIP·폴더 삭제는 VM에서 다시 확인해야 한다.

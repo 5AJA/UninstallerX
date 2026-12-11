@@ -1,5 +1,6 @@
 """Focused permanent-deletion gate boundaries."""
 import unittest
+from types import SimpleNamespace
 
 from uninstallerx.discovery import collect
 from uninstallerx.gate import Action, Gate
@@ -21,6 +22,77 @@ def context(host):
 
 
 class V3GateTests(unittest.TestCase):
+    def test_opaque_temp_role_folder_needs_independent_owner_marker(self):
+        host, _exe, _owned, _unrelated = installed_host()
+        path = r"C:\Users\fixture\AppData\Local\Temp\Orbit Cache 01"
+        host.add_file(path + r"\state.bin", b"cache owner: Orbit Studio")
+        _candidate, gate, ctx = context(host)
+        snapshot = host.path_snapshot(path, deep=True)
+        observation = Observation("R1", path, "dir", snapshot, "TEMP")
+        action = Action("delete_path", path, "residual", "model_observed",
+                        observation_id="R1", snapshot=snapshot)
+
+        denied = gate.check_v3(action, ctx, {"R1": observation})
+        self.assertTrue(any(item["name"] == "scope" and item["verdict"] == "deny" for item in denied), denied)
+        observation.direct_content = True  # set only after the investigator reads an owner marker
+        allowed = gate.check_v3(action, ctx, {"R1": observation})
+        self.assertFalse(any(item["verdict"] == "deny" for item in allowed), allowed)
+
+    def test_deep_chunk_only_inherits_scope_from_exact_selected_appdata_folder(self):
+        host, _exe, _owned, _unrelated = installed_host()
+        parent = r"C:\Users\fixture\AppData\Local\Silverline Labs\Orbit Studio"
+        child = parent + r"\User Data\Default\Cache\part.bin"
+        host.add_file(child, b"app cache")
+        _candidate, gate, ctx = context(host)
+        snap = host.path_snapshot(child)
+
+        def scope_for(source_parent_id, source_parent_path, *, include_parent=True,
+                      parent_kind="dir", parent_evidence=("ER1",), target=child):
+            observed = SimpleNamespace(id="R2", target=target, kind="file", snapshot=snap,
+                                       key=None, name=None, view="64", direct_content=False,
+                                       source_parent_id=source_parent_id,
+                                       source_parent_path=source_parent_path)
+            action = Action("delete_path", target, "residual", "model_observed",
+                            observation_id="R2", snapshot=snap)
+            observations = {"R2": observed}
+            if include_parent and source_parent_id and source_parent_path:
+                observations[source_parent_id] = SimpleNamespace(
+                    id=source_parent_id, target=source_parent_path, kind=parent_kind,
+                    model_evidence=parent_evidence)
+            guards = gate.check_v3(action, ctx, observations)
+            return next(item for item in guards if item["name"] == "scope")
+
+        self.assertEqual(scope_for("R1", parent)["verdict"], "allow")
+        self.assertEqual(scope_for("R1", parent, include_parent=False)["verdict"], "deny")
+        self.assertEqual(scope_for("R1", parent, parent_kind="file")["verdict"], "deny")
+        self.assertEqual(scope_for("R1", parent, parent_evidence=())["verdict"], "deny")
+        self.assertEqual(scope_for(None, parent)["verdict"], "deny")
+        self.assertEqual(scope_for("R1", None)["verdict"], "deny")
+        self.assertEqual(scope_for("R1", r"C:\Users\fixture\AppData\Local\Silverline Labs")["verdict"],
+                         "deny")
+        self.assertEqual(scope_for("R1", r"C:\Users\fixture\AppData\Local\Silverline Labs\OtherProduct")
+                         ["verdict"], "deny")
+
+    def test_deep_chunk_cannot_use_temp_or_sibling_as_selected_parent(self):
+        host, _exe, _owned, _unrelated = installed_host()
+        _candidate, gate, ctx = context(host)
+        parent = r"C:\Users\fixture\AppData\Local\Temp\Orbit Studio"
+        target = parent + r"\cache\nested\deep\part.bin"
+        host.add_file(target, b"temp cache")
+        snap = host.path_snapshot(target)
+        observed = SimpleNamespace(id="R2", target=target, kind="file", snapshot=snap,
+                                   key=None, name=None, view="64", direct_content=False,
+                                   source_parent_id="R1", source_parent_path=parent)
+        parent_observed = SimpleNamespace(id="R1", target=parent, kind="dir", model_evidence=("ER1",))
+        action = Action("delete_path", target, "residual", "model_observed",
+                        observation_id="R2", snapshot=snap)
+        guards = gate.check_v3(action, ctx, {"R1": parent_observed, "R2": observed})
+        self.assertEqual(next(item for item in guards if item["name"] == "scope")["verdict"], "deny")
+
+        observed.source_parent_path = r"C:\Users\fixture\AppData\Local\Orbit Studio"
+        guards = gate.check_v3(action, ctx, {"R1": parent_observed, "R2": observed})
+        self.assertEqual(next(item for item in guards if item["name"] == "scope")["verdict"], "deny")
+
     def test_start_menu_shortcut_uses_its_target_before_appdata_scope(self):
         host, exe, _owned, _unrelated = installed_host()
         path = r"C:\Users\fixture\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Orbit Studio.lnk"

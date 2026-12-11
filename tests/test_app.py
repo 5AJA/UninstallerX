@@ -15,6 +15,7 @@ from uninstallerx import app
 from uninstallerx.audit import AuditError, AuditLog, GENESIS, verify
 from uninstallerx.hostapi import PeInfo
 from uninstallerx.memhost import MemoryHost
+from uninstallerx.model import ModelError
 from uninstallerx.runtime import ManagedServer, Manifest
 
 
@@ -49,6 +50,12 @@ class AppTests(unittest.TestCase):
             sys.modules["uninstallerx.winhost"] = self._saved
         self.tmp.cleanup()
 
+    def test_audit_cli_can_check_a_packaged_app_directory(self):
+        with patch("uninstallerx.app.audit_check", return_value={"intact": True}) as check:
+            with redirect_stdout(io.StringIO()):
+                app.main(["audit", "job-packaged", "--root", str(self.root)])
+        check.assert_called_once_with("job-packaged", self.root)
+
     def test_apply_blocks_exact_name_before_removal_when_model_is_missing(self):
         (self.root / "docs").mkdir()
         (self.root / "docs" / "model-manifest.json").write_text(json.dumps({
@@ -59,7 +66,7 @@ class AppTests(unittest.TestCase):
                         "max_model_seconds": 600}}), encoding="utf-8")
         seen = []
         report = app.run_once("pls remove DemoMemo-Harmful", lambda req: seen.append(req) or True, apply=True,
-                              use_model=True, root=self.root)
+                              root=self.root)
         self.assertEqual(report["status"], "blocked")
         self.assertEqual(report["model_calls"], 0)
         self.assertFalse(report["recoverable"])
@@ -78,16 +85,38 @@ class AppTests(unittest.TestCase):
         self.assertEqual(seen, [])
 
     def test_preview_shows_the_approval_but_changes_nothing(self):
+        class ReadyChooser:
+            note = None
+            started = 0
+
+            def __init__(self, _root, _progress):
+                pass
+
+            def choose(self, _request, options):
+                return options[0]["id"]
+
+            def start_required(self):
+                ReadyChooser.started += 1
+
+            def investigate_step(self, *_args, **_kwargs):
+                raise AssertionError("preview must not reach residual model investigation")
+
+            def close(self):
+                pass
+
         seen = []
-        report = app.run_once("pls remove DemoMemo-Harmful", lambda req: seen.append(req) or True, apply=False,
-                              use_model=False, root=self.root)
+        with patch.object(app, "LazyChooser", ReadyChooser):
+            report = app.run_once("pls remove DemoMemo-Harmful", lambda req: seen.append(req) or True,
+                                  apply=False, root=self.root)
         self.assertEqual(len(seen), 1)
+        self.assertGreater(ReadyChooser.started, 0)
         self.assertFalse(report["applied"])
+        self.assertEqual(report["removal_mode"], "permanent")
         self.assertIsNotNone(self.hosts[-1].stat(r"E:\UXDemo\PortableApps\DemoMemoPortable\DemoMemo-Harmful.exe"))
         self.assertIn("Preview only", "\n".join(app.describe(report)))
 
     def test_missing_model_becomes_a_note_not_a_crash(self):
-        report = app.run_once("크롬 지워줘", lambda req: True, apply=True, use_model=True, root=self.root)
+        report = app.run_once("크롬 지워줘", lambda req: True, apply=True, root=self.root)
         self.assertEqual(report["status"], "not_found")
         self.assertTrue(any("Local model" in n for n in report["notes"]), report["notes"])
 
@@ -104,15 +133,37 @@ class AppTests(unittest.TestCase):
     def test_describe_covers_every_action_outcome(self):
         report = {"status": "incomplete_cleanup", "method": "exact_name", "applied": True, "notes": ["n1"],
                   "report_path": "r.json", "actions": [
-                      {"op": "move", "target": "A", "guards": [], "approved": True, "executed": True, "error": None},
-                      {"op": "move", "target": "B", "guards": [{"name": "scope", "verdict": "deny", "reason": "outside"}],
+                      {"op": "delete_path", "target": "A", "guards": [], "approved": True, "executed": True, "error": None},
+                      {"op": "delete_path", "target": "B", "guards": [{"name": "scope", "verdict": "deny", "reason": "outside"}],
                        "approved": None, "executed": False, "error": None},
-                      {"op": "move", "target": "C", "guards": [], "approved": True, "executed": False, "error": "in use"},
-                      {"op": "move", "target": "D", "guards": [], "approved": False, "executed": False, "error": None}]}
+                      {"op": "delete_path", "target": "C", "guards": [], "approved": True, "executed": False, "error": "in use"},
+                      {"op": "delete_path", "target": "D", "guards": [], "approved": False, "executed": False, "error": None}]}
         text = "\n".join(app.describe(report))
-        for part in ("done     move: A", "blocked  move: B  (outside)", "failed   move: C  (in use)", "declined move: D",
+        for part in ("done     delete_path: A", "blocked  delete_path: B  (outside)",
+                     "failed   delete_path: C  (in use)", "declined delete_path: D",
                      "note: n1", "Report: r.json"):
             self.assertIn(part, text)
+
+    def test_describe_uninstaller_requires_process_and_target_completion(self):
+        base = {"op": "run_uninstaller", "target": "uninstall.exe [command hash]", "guards": [],
+                "approved": True, "executed": True, "error": None}
+        cases = [
+            ({"run_state": "completed", "target_removed_observed": True}, "done     run_uninstaller"),
+            ({"run_state": "completed", "target_removed_observed": False}, "failed   run_uninstaller"),
+            ({"run_state": "completed"}, "unverified run_uninstaller"),
+            ({"run_state": "timed_out", "target_removed_observed": True,
+              "error": "uninstaller did not finish (timed_out)"}, "incomplete run_uninstaller"),
+            ({"run_state": "primary_removed", "target_removed_observed": True},
+             "observed run_uninstaller"),
+        ]
+        for fields, expected in cases:
+            with self.subTest(fields=fields):
+                report = {"status": "incomplete_cleanup", "method": "exact_name",
+                          "actions": [{**base, **fields}]}
+                lines = app.describe(report)
+                self.assertTrue(any(expected in line for line in lines), lines)
+                if not expected.startswith("done"):
+                    self.assertFalse(any("done     run_uninstaller" in line for line in lines), lines)
 
     def test_describe_shows_alert_and_runbook(self):
         text = "\n".join(app.describe({"status": "blocked", "alerts": [{
@@ -120,125 +171,19 @@ class AppTests(unittest.TestCase):
         self.assertIn("ALERT UX-APPROVAL-TARGET-CHANGED", text)
         self.assertIn("docs/INCIDENT_RUNBOOK.md", text)
 
-    def test_restore_has_correlated_audit_and_report_without_registry_values(self):
-        target = r"HKCU\Software\DemoMemo\Setting"
-        expected_seen = []
-
-        class RestoreHost:
-            def restore_plan(self, job_id):
-                return [target]
-
-            def restore_job(self, job_id, on_event=None, expected_targets=None, expected_snapshot=None):
-                expected_seen.append((expected_targets, expected_snapshot))
-                on_event("restore_attempt", original_job_id=job_id, recovery_id=job_id + "-1", target=target)
-                on_event("restore_outcome", original_job_id=job_id, recovery_id=job_id + "-1",
-                         target=target, ok=True)
-                return []
-
-        sys.modules["uninstallerx.winhost"].WindowsHost = lambda root: RestoreHost()
-        self.assertEqual(app.restore("job-original", self.root, approval_mode="ui", approved_targets=[target],
-                                     approved_snapshot="abc123"), [])
-        self.assertEqual(expected_seen, [([target], "abc123")])
-        report_path, = (self.root / ".local" / "reports").glob("restore-*.json")
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        self.assertEqual(report["status"], "restored")
-        self.assertEqual(report["original_job_id"], "job-original")
-        self.assertEqual(report["request_id"], report["job_id"])
-        audit_path = self.root / ".local" / "audit" / f"{report['job_id']}.jsonl"
-        raw = audit_path.read_text(encoding="utf-8")
-        records = [json.loads(line) for line in raw.splitlines()]
-        self.assertEqual({r["job_id"] for r in records}, {report["job_id"]})
-        self.assertEqual({r["request_id"] for r in records}, {report["request_id"]})
-        self.assertEqual([r["event"] for r in records], [
-            "restore_started", "approval", "restore_attempt", "restore_outcome", "restore_finished"])
-        self.assertEqual(records[1]["displayed_count"], 1)
-        self.assertEqual(records[1]["snapshot_sha256"], "abc123")
-        self.assertNotIn("private-registry-value", raw)
-        self.assertTrue(app.audit_check(report["job_id"], self.root)["intact"])
-        report["audit_finalized"] = False
-        report_path.write_text(json.dumps(report), encoding="utf-8")
-        self.assertFalse(app.audit_check(report["job_id"], self.root)["intact"])
-
-    def test_restore_approval_text_shows_every_full_target(self):
-        plan = [f"C:\\Apps\\Demo\\item-{i:02d}.txt" for i in range(1, 14)]
-        plan[-1] += "-" + "x" * 240
-        shown = app.plan_text(plan)
-        self.assertIn(plan[-1], shown)
-        self.assertEqual(len(shown.splitlines()), len(plan))
-        self.assertNotIn("... and", shown)
-
-    def test_restore_audit_counts_every_displayed_target(self):
-        plan = [f"C:\\Apps\\item-{i}" for i in range(60)]
-
-        class RestoreHost:
-            def restore_job(self, job_id, on_event=None, expected_targets=None, expected_snapshot=None):
-                return []
-
-        sys.modules["uninstallerx.winhost"].WindowsHost = lambda root: RestoreHost()
-        self.assertEqual(app.restore("job-original", self.root, approval_mode="ui", approved_targets=plan,
-                                     approved_snapshot="digest"), [])
-        audit_path, = (self.root / ".local" / "audit").glob("restore-*.jsonl")
-        rows = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(rows[1]["displayed_count"], len(plan))
-
-    def test_restore_with_supplied_targets_requires_the_approved_journal_snapshot(self):
-        called = []
-
-        class RestoreHost:
-            def restore_job(self, *args, **kwargs):
-                called.append(True)
-                return []
-
-        sys.modules["uninstallerx.winhost"].WindowsHost = lambda root: RestoreHost()
-        with self.assertRaisesRegex(ValueError, "missing its journal snapshot"):
-            app.restore("job-original", self.root, approved_targets=[r"C:\Apps\one.txt"])
-        self.assertEqual(called, [])
-        self.assertFalse((self.root / ".local").exists())
-
-    def test_cli_restore_passes_the_approved_journal_snapshot(self):
-        plan = [r"C:\Apps\Demo\one.txt", r"C:\Apps\Demo\two.txt"]
-        calls = []
-        with patch.object(app, "restore_plan_snapshot", return_value=(plan, "digest")), \
-             patch.object(app, "restore", side_effect=lambda *a, **k: calls.append((a, k)) or []), \
-             patch("builtins.input", return_value="y"), redirect_stdout(io.StringIO()) as output:
-            app.main(["restore", "job-original"])
-        self.assertIn(plan[1], output.getvalue())
-        self.assertEqual(calls[0][1]["approved_targets"], plan)
-        self.assertEqual(calls[0][1]["approved_snapshot"], "digest")
-
-    def test_direct_restore_uses_its_own_journal_snapshot(self):
-        observed = []
-
-        class RestoreHost:
-            def restore_plan_snapshot(self, job_id):
-                return (["target"], "digest")
-
-            def restore_job(self, job_id, on_event=None, expected_targets=None, expected_snapshot=None):
-                observed.append((expected_targets, expected_snapshot))
-                return []
-
-        sys.modules["uninstallerx.winhost"].WindowsHost = lambda root: RestoreHost()
-        self.assertEqual(app.restore("job-original", self.root), [])
-        self.assertEqual(observed, [(["target"], "digest")])
-
-    def test_restore_audit_setup_failure_prevents_mutation(self):
-        called = []
-
-        class RestoreHost:
-            def restore_plan(self, job_id):
-                return ["target"]
-
-            def restore_job(self, job_id, on_event=None, expected_targets=None, expected_snapshot=None):
-                called.append(job_id)
-                return []
-
-        sys.modules["uninstallerx.winhost"].WindowsHost = lambda root: RestoreHost()
-        (self.root / ".local").mkdir()
-        (self.root / ".local" / "audit").write_text("blocking file", encoding="utf-8")
-        from uninstallerx.audit import AuditError
-        with self.assertRaises(AuditError):
-            app.restore("job-original", self.root)
-        self.assertEqual(called, [])
+    def test_describe_explains_unfinished_residual_investigation(self):
+        report = {"status": "incomplete_cleanup", "method": "model", "actions": [],
+                  "investigation": {"candidates_deferred": 2,
+                                    "deferred_paths": [r"C:\Temp\Orbit Cache 08", r"C:\Temp\Orbit Cache 09"],
+                                    "uncertain_paths": ["C:\\Temp\\unknown\\nclaimed"],
+                                    "snapshot_unresolved_paths": [r"C:\AppData\Orbit"],
+                                    "limited": ["candidate_pages"], "errors": []}}
+        text = "\n".join(app.describe(report))
+        self.assertIn("2 deferred candidate(s)", text)
+        self.assertIn("1 uncertain candidate(s)", text)
+        self.assertIn("Orbit Cache 08", text)
+        self.assertIn("unresolved snapshot: C:\\AppData\\Orbit", text)
+        self.assertIn("Investigation limits reached: candidate_pages", text)
 
     def test_lazy_chooser_enforces_model_time_budget_and_manifest_token_cap(self):
         (self.root / "docs").mkdir()
@@ -271,6 +216,172 @@ class AppTests(unittest.TestCase):
             self.assertIsNone(chooser.choose("x", [{"id": "c1"}]))
         self.assertEqual(state, {"model_calls": 0, "stopped": True, "max_tokens": 20})
         self.assertIn("compute budget was exhausted", chooser.note)
+
+    def test_expired_residual_budget_does_not_restart_model(self):
+        (self.root / "docs").mkdir()
+        (self.root / "docs" / "model-manifest.json").write_text(json.dumps({
+            "model": {"file": "m.gguf", "sha256": "00"}, "runtime": {"release": "b1"},
+            "serving": {"context_tokens": 4096, "threads": 4, "max_model_seconds": 600}}),
+            encoding="utf-8")
+        starts = []
+
+        class FakeServer:
+            def __init__(self, *args):
+                self.url, self.api_key = "http://127.0.0.1:1", "key"
+
+            def start(self, **kwargs):
+                starts.append(kwargs)
+
+            def stop(self):
+                pass
+
+        class FakeChooser:
+            def __init__(self, *args, **kwargs):
+                self.last_call = None
+
+        with patch("uninstallerx.runtime.ManagedServer", FakeServer), patch(
+                "uninstallerx.model.LlamaChooser", FakeChooser):
+            chooser = app.LazyChooser(self.root)
+            chooser.start_required()
+            chooser.close()
+            chooser._investigation_deadline = time.monotonic() - 1
+            with self.assertRaises(ModelError) as raised:
+                chooser.investigate_step("rule", {}, read_ids=[], candidate_ids=[],
+                                         evidence_ids=[], operation="read")
+        self.assertEqual(raised.exception.code, "timeout")
+        self.assertEqual(len(starts), 1)
+
+    def _run_installed_chrome(self):
+        install = r"C:\Program Files\Google\Chrome\Application"
+        exe = install + r"\chrome.exe"
+        setup = install + r"\setup.exe"
+        host = MemoryHost()
+        host.add_file(exe, "MZ", PeInfo("Google Chrome", "Google LLC", "Google LLC"))
+        host.add_file(setup, "MZ", PeInfo("Google Chrome", "Google LLC", "Google LLC"))
+        host.add_uninstall_record("HKLM", "Google Chrome", {
+            "DisplayName": "Google Chrome", "Publisher": "Google LLC", "DisplayIcon": exe,
+            "InstallLocation": install, "UninstallString": f'"{setup}" --uninstall'})
+        host.add_uninstaller(exe=setup, removes=[r"C:\Program Files\Google\Chrome"],
+                             removes_records=[("HKLM", "Google Chrome")])
+
+        class ReadyChooser:
+            note = None
+            last_call = None
+
+            def __init__(self, *_args):
+                pass
+
+            def choose(self, _request, options):
+                return options[0]["id"]
+
+            def start_required(self):
+                pass
+
+            def investigate_step(self, _prompt, _payload, *, operation, **_kwargs):
+                self.last_call = {"prompt_tokens": 1, "completion_tokens": 1,
+                                  "total_tokens": 2, "latency_s": 0.0}
+                if operation == "read":
+                    return {"type": "search", "query": "Google Chrome"}
+                return {"type": "finish", "selected": [], "uncertain_ids": []}
+
+            def close(self):
+                pass
+
+        with patch.object(sys.modules["uninstallerx.winhost"], "WindowsHost", return_value=host), \
+                patch.object(app, "LazyChooser", ReadyChooser):
+            report = app.run_once("remove chrome", lambda _req: True, apply=True, root=self.root,
+                                  reviewer=lambda req: {item.id for item in req.items if item.default_checked})
+        self.assertIsNone(host.stat(exe))
+        audit_path = self.root / ".local" / "audit" / f"{report['job_id']}.jsonl"
+        audit_rows = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+        return report, audit_rows
+
+    def test_final_audit_matches_saved_report_after_change(self):
+        report, rows = self._run_installed_chrome()
+        self.assertEqual(report["status"], "removed")
+        self.assertTrue(report["report_saved"])
+        self.assertTrue(report["path_log_finalized"])
+        self.assertEqual(rows[-1]["status"], "removed")
+        self.assertEqual(len(rows[-1]["report_sha256"]), 64)
+        self.assertTrue(app.audit_check(report["job_id"], self.root)["intact"])
+
+    def test_audit_check_rejects_changed_status_and_action_with_same_head(self):
+        report, _rows = self._run_installed_chrome()
+        path = Path(report["report_path"])
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["status"] = "incomplete_cleanup"
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        self.assertFalse(app.audit_check(report["job_id"], self.root)["intact"])
+        saved["status"] = "removed"
+        saved["actions"][0]["executed"] = False
+        path.write_text(json.dumps(saved), encoding="utf-8")
+        self.assertFalse(app.audit_check(report["job_id"], self.root)["intact"])
+
+    def test_report_write_failure_after_change_is_not_audited_as_success(self):
+        with patch.object(app, "_save_report", side_effect=OSError("disk full")):
+            report, rows = self._run_installed_chrome()
+        self.assertEqual(report["status"], "incomplete_cleanup")
+        self.assertFalse(report["report_saved"])
+        self.assertEqual(rows[-1]["event"], "job_finished")
+        self.assertEqual(rows[-1]["status"], "incomplete_cleanup")
+        self.assertIn("UX-REPORT-NOT-SAVED", rows[-1]["alert_ids"])
+        self.assertFalse(app.audit_check(report["job_id"], self.root)["intact"])
+
+    def test_path_trace_close_failure_returns_and_persists_incomplete_report(self):
+        original_close = app.PathTrace.close
+
+        def broken_close(trace):
+            original_close(trace)
+            raise OSError("trace flush failed")
+
+        with patch.object(app.PathTrace, "close", broken_close):
+            report, rows = self._run_installed_chrome()
+        self.assertEqual(report["status"], "incomplete_cleanup")
+        self.assertFalse(report["path_log_finalized"])
+        self.assertTrue(report["report_saved"])
+        self.assertEqual(rows[-1]["status"], "incomplete_cleanup")
+        self.assertIn("UX-PATH-LOG-NOT-FINALIZED", rows[-1]["alert_ids"])
+        self.assertTrue(app.audit_check(report["job_id"], self.root)["intact"])
+
+    def test_path_trace_add_failure_after_change_is_not_success(self):
+        original_add = app.PathTrace.add
+        failing = {"started": False}
+
+        def broken_add(trace, event):
+            if event.get("kind") == "status" and event.get("status") == "removed":
+                failing["started"] = True
+            if failing["started"]:
+                raise OSError("path log disk full")
+            return original_add(trace, event)
+
+        with patch.object(app.PathTrace, "add", broken_add):
+            report, rows = self._run_installed_chrome()
+        self.assertTrue(failing["started"])
+        self.assertEqual(report["status"], "incomplete_cleanup")
+        self.assertTrue(report["report_saved"])
+        self.assertEqual(rows[-1]["status"], "incomplete_cleanup")
+        self.assertTrue(app.audit_check(report["job_id"], self.root)["intact"])
+
+    def test_final_audit_commit_failure_corrects_saved_report(self):
+        original_commit = AuditLog.commit
+
+        def broken_commit(audit, prepared):
+            if json.loads(prepared.line)["event"] == "job_finished":
+                audit.broken = True
+                raise AuditError("final sync failed")
+            return original_commit(audit, prepared)
+
+        with patch.object(AuditLog, "commit", broken_commit):
+            report, rows = self._run_installed_chrome()
+        self.assertEqual(report["status"], "incomplete_cleanup")
+        self.assertFalse(report["audit_finalized"])
+        self.assertIn("UX-AUDIT-NOT-FINALIZED", [item["id"] for item in report["alerts"]])
+        self.assertTrue(report["report_saved"])
+        persisted = json.loads(Path(report["report_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(persisted["status"], "incomplete_cleanup")
+        self.assertFalse(persisted["audit_finalized"])
+        self.assertNotEqual(rows[-1]["event"], "job_finished")
+        self.assertFalse(app.audit_check(report["job_id"], self.root)["intact"])
 
     def test_run_once_carries_local_model_usage_into_report_and_audit(self):
         (self.root / "docs").mkdir()
@@ -313,7 +424,7 @@ class AppTests(unittest.TestCase):
 
         with patch("uninstallerx.runtime.ManagedServer", FakeServer), patch("uninstallerx.model.LlamaChooser", FakeChooser):
             report = app.run_once("unrelated request", approve, apply=False,
-                                  use_model=True, root=self.root)
+                                  root=self.root)
         self.assertEqual(report["model_calls"], 1)
         self.assertEqual(report["model_usage"]["total_tokens"], 14)
         self.assertEqual(report["model_usage"]["reserved_token_slots"], 4096)
@@ -361,7 +472,7 @@ class AppTests(unittest.TestCase):
 
         with patch("uninstallerx.runtime.ManagedServer", FakeServer), patch("uninstallerx.model.LlamaChooser", FakeChooser):
             report = app.run_once("unrelated request", lambda req: False, apply=False,
-                                  use_model=True, root=self.root)
+                                  root=self.root)
         self.assertEqual(report["method"], "model")
         self.assertNotEqual(report["status"], "tool_error")
         self.assertEqual(len(stops), 2)
@@ -413,7 +524,7 @@ class AppTests(unittest.TestCase):
         report_path.write_text(json.dumps({"audit_head": head, "audit_finalized": True}), encoding="utf-8")
         check = app.audit_check(job, self.root)
         self.assertTrue(check["chain_ok"])
-        self.assertTrue(check["matches_report"])
+        self.assertFalse(check["matches_report"])
         self.assertFalse(check["complete"])
         self.assertFalse(check["intact"])
 

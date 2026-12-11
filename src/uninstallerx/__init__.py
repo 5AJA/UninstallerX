@@ -1,1 +1,1 @@
-"""UninstallerX v2."""
+"""UninstallerX v3."""
