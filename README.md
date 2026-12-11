@@ -1,37 +1,25 @@
-# UninstallerX v3
+# UninstallerX
 
-UninstallerX는 Windows 프로그램 제거 과제용 로컬 AI 에이전트입니다. 사용자가 제거할 앱을 말하면 설치 기록과 실행 파일로 대상을 찾습니다. 설치형 앱은 정규 제거 프로그램을 실행하고, 포터블 앱은 앱 전용 폴더 전체를 승인받아 제거합니다. 이후 로컬 Qwen3-4B가 실제 파일 내용과 메타데이터를 조사해 잔여물 후보를 판단합니다. 코드는 모델이 고른 관찰 ID를 안전 게이트로 검사합니다. UI에서는 사용자가 항목별 선택과 최종 확인을 마친 뒤 영구 삭제하며, CLI의 실제 제거는 항목별 승인을 받습니다.
+UninstallerX removes Windows applications and helps find their leftover files and settings. It uses a local Qwen model to assess evidence, while code controls discovery, safety checks, and deletion.
 
-**검증 상태(2026-12-11):** v3 코드는 `v3` 브랜치에 있습니다. 메모리 Windows·Windows 호스트 테스트와 고정 Qwen의 합성 시험을 수행했습니다. 이전 VM 빌드에서는 FTK Imager의 정규 제거 뒤 설치 ISO 누락, Chrome 설치 EXE의 안전 게이트 차단, `UXDemo-Harmful` 샘플 안의 포터블 앱 식별 실패를 확인했고 원인에 맞춰 수정했습니다. 같은 VM에서 `UXDemo-Benign`의 앱 전용 폴더 삭제도 관찰했습니다. 사용자는 수정된 빌드가 잘 동작하는 것으로 보고했지만, 이번 재실행의 보고서·감사 로그는 이 작업 공간에 복사되지 않아 개별 삭제 결과를 검증하지 못했습니다. FTK 설치 ISO의 수정 후 VM 재시험 기록도 없습니다. 합성 설치 매체 시험에서는 고정 Qwen이 EXE·MSI·ISO 세 파일을 선택·제거하고 무관한 두 파일을 보존했으며, ISO9660 IMG는 별도 통합·호스트 테스트로 판독 흐름을 확인했습니다.
+## Team Roles
 
-설치형 ZIP 합성 사례에서는 고정 Qwen이 진짜 ZIP과 다른 앱 실행 파일이 섞인 미끼 ZIP을 모두 선택했습니다. 게이트는 진짜 ZIP만 삭제 대상으로 허용했고 미끼는 차단·보존했으며, 작업은 `incomplete_cleanup`으로 보고됐습니다. 이 결과는 모델의 오판 가능성과 게이트 검사의 역할을 함께 보여 줍니다.
+| Team member | Assigned boundary |
+| --- | --- |
+| Hyeonwoo Kang | Agent orchestration ↔ security gate |
+| Seungmin Lee | Security gate ↔ system cleanup tools |
 
-## 처리 흐름
+## Architecture
 
-| 순서 | 주체 | 동작 |
-| --- | --- | --- |
-| 1 | 코드, 필요 시 모델 | 설치 기록·실행 파일을 모으고 요청한 앱을 식별 |
-| 2 | 코드와 사용자 | 설치형은 제거 명령·경로·서명을 검사하고 경고를 표시한 뒤 사용자 승인을 받아 실행, 포터블은 전용 폴더 전체를 검사하고 승인받아 영구 삭제 |
-| 3 | 코드 | AppData, LocalAppData, LocalLow, ProgramData, Temp, 설치·포터블 원본 폴더, 바탕화면·Downloads의 일반 파일, 바탕화면·시작 메뉴 바로가기, ZIP, HKCU/HKLM Software 32·64비트 뷰를 제한된 범위에서 조사. EXE·MSI·설치형 ZIP과 ISO·IMG 중 ISO9660으로 읽히는 이미지의 내부 단서를 확인 |
-| 4 | 모델 | 코드가 수집해 제시한 파일 내용·폴더 자식·레지스트리 값·바로가기 대상·설치 파일 메타데이터를 근거로 잔여물 ID를 선택·보류·제외. 불확실한 항목은 남기고 결과에 기록 |
-| 5 | 코드와 사용자 | 게이트가 보호 경로, 다른 앱 소유, 연결, 내용 및 변경 여부를 검사. 허용된 후보는 기본 체크 상태로 표시하며 사용자가 해제 가능 |
-| 6 | 코드 | 최종 영구 삭제 확인 후 선택된 대상만 다시 검사·삭제하고 감사 로그와 결과 보고서 작성 |
+![UninstallerX architecture and trust boundaries with the local Qwen3-4B model](img/architecture-qwen-4b.png)
 
-모델은 파일 경로나 명령을 직접 실행하지 않습니다. 삭제 대상은 코드가 발급한 관찰 ID로만 지정합니다. 사용자 선택만으로 게이트의 거부를 해제할 수도 없습니다. 잔여물 삭제에는 복구 기능이 없으며, 언인스톨러가 자체적으로 변경한 내용도 되돌리지 못합니다. 시험 중 복구가 필요하면 VM 스냅샷이나 별도로 보관한 백업을 사용합니다.
+The model can select only IDs that the application observed. It cannot submit a path or command for execution. Items blocked by safety checks cannot be selected. Allowed cleanup items are checked by default and can be deselected.
 
-UI의 고정 문구는 영어입니다. 별도의 AI 활동 기록 영역, 항목별 삭제 검토 영역, 전체 너비의 경로 로그가 있습니다. 찾은 경로는 화면에서 최신 항목을 보여 주고 `.local/scan/<job-id>.jsonl`에도 전부 기록합니다. `img/logo.ico`와 `img/logo.png`는 v1 로고입니다.
+## Run on Windows
 
-판독할 근거가 없거나 크기·시간 한도 때문에 확인하지 못한 앱 관련 경로는 작업 결과의 `unassessed` 목록과 보고서 `investigation.unassessed_paths`에 표시합니다. 탐색 경로 로그에 파일명이 나타난 것만으로 AI가 그 파일을 잔여물 후보로 판단한 것은 아닙니다.
+Source execution and building require Python 3.13, uv, and PowerShell. Removing installed applications requires administrator privileges. The setup script downloads the pinned Qwen3-4B model and llama.cpp runtime and verifies their hashes against [the model manifest](docs/model-manifest.json).
 
-잔여물 조사 중 불확실한 항목은 사용자에게 하나씩 묻지 않고 삭제 대상에서 제외해 결과에 기록합니다. 모델은 최대 한 번 증거를 더 읽거나 검색하고, 삭제 가능한 후보를 4개씩 최대 세 묶음으로 판단합니다. Temp에서 제품 별칭과 캐시·임시 데이터 역할이 함께 드러나는 폴더는 폴더 자체와 자식 내용을 관찰해 모델에 제시합니다. 일반적인 앱 이름 판별에 걸리지 않는 Temp 폴더는 자식 내용에서 독립적인 소유자 표지가 확인되어야 삭제를 허용합니다. 모델이 선택하고 안전 검사를 통과한 폴더의 하위 파일은 중복 판정하지 않습니다. 모델이 선택한 큰 앱 전용 AppData 폴더는 안전하게 검사 가능한 하위 묶음으로 나눠 최종 검토에 표시합니다. 각 묶음은 기본 체크되지만 사용자가 해제할 수 있습니다. 파일 수·용량·시간·삭제 횟수 제한에 걸려 남은 경로는 `incomplete_cleanup`으로 명시합니다.
-
-AppData·Temp 등의 개별 파일도 처음에는 해시 없이 파일 식별 정보만 수집합니다. 제한된 내용 읽기는 이 식별 정보를 전후로 확인하고, AI가 삭제 대상으로 고른 파일에만 전체 해시 스냅샷을 만듭니다. 크거나 읽기 어려운 파일이 후보에서 조용히 사라지지 않도록 실패 경로를 보고합니다.
-
-설치형 앱을 `remove 앱 이름`으로 요청하면 다운로드한 EXE의 제품명이 같거나 파일명에 `Setup`이 없어도 설치 파일을 별도의 1차 제거 대상으로 취급하지 않습니다. 정규 제거 뒤 바탕화면·Downloads에서 발견한 설치 파일을 잔여물 후보로 AI에 전달하고, 선택된 파일은 최종 항목별 검토를 거칩니다. 파일의 정확한 전체 이름이나 전체 경로를 직접 요청한 경우에만 그 파일 자체를 1차 제거 대상으로 해석합니다. 바탕화면·Downloads는 바로 아래와 한 단계 하위 폴더까지 방문합니다. EXE의 PE 제품명·회사명, MSI의 제품명·제조사, ISO9660 형식인 ISO·IMG의 볼륨·응용 프로그램·루트 파일명, 설치형 ZIP의 EXE/MSI 멤버 이름을 단서로 사용하지만 이 값도 파일 제작자의 주장입니다. 설치형 ZIP은 모든 실행 멤버가 해당 앱을 가리키고 개인 문서·미디어가 없어야 삭제 게이트를 통과합니다. 포터블 ZIP은 원래 EXE와 실제 해시가 같아야 합니다. EXE는 앱을 가리키는 파일명과 설치 앱 게시자에 맞는 PE 회사명이 함께 확인되면, PE 제품명이 범용 설치기 이름이어도 AI 선택·최종 검토로 진행합니다. 실제 설치된 다른 앱의 내부 제품명과 충돌하면 차단합니다. PE 회사명도 파일 제작자가 지정할 수 있으므로 확정 증거는 아닙니다. 형식을 판독할 수 없는 파일은 삭제 근거로 취급하지 않습니다. 앱 이름에 맞더라도 설치 멤버 근거가 없는 ZIP, ISO9660으로 판독되지 않는 IMG, 7z·MSIX 등은 `investigation.unassessed_paths`와 `incomplete_cleanup`에 남깁니다. 내부 단서가 확인된 설치 매체를 AI가 선택하지 않았는데 파일이 남아 있어도 `incomplete_cleanup`입니다. AI는 파일 시스템 전체를 자율적으로 검색하지 않으며 코드가 전달한 후보만 판단합니다.
-
-## Windows에서 실행
-
-소스로 실행하거나 EXE를 빌드하려면 Python 3.13과 `uv`가 필요합니다. 실제 제거에는 관리자 권한이 필요합니다. 완성된 EXE는 Python이나 `uv`를 별도로 설치하지 않아도 실행할 수 있습니다. 고정된 Qwen3-4B GGUF와 llama.cpp 런타임은 `docs/model-manifest.json`에 명시되어 있습니다. 준비 스크립트가 해시를 검사합니다.
+From the repository root:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\setup_local_model.ps1
@@ -39,30 +27,32 @@ $env:PYTHONPATH = 'src'
 uv run --no-project --python 3.13 python -m uninstallerx ui
 ```
 
-제출용 EXE는 다음 한 명령으로 만듭니다. 스크립트가 고정 모델과 런타임을 준비·검증하고, v1 로고를 포함해 빌드합니다. 다시 실행해도 새 빌드가 완성된 뒤 기존 `dist\UninstallerX`를 교체하며, 이전 빌드는 `.local\build-backups`에 보관합니다.
+Enter a request such as `remove Google Chrome`. Approve the official uninstaller or portable app folder, then review any leftover items. The UI shows current activity and scanned paths.
+
+### Build the release
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1
 .\dist\UninstallerX\UninstallerX.exe
 ```
 
-UI와 배포 EXE는 사용자 승인에 따라 실제 제거를 진행합니다. 개발용 CLI `remove` 명령은 `--apply`가 없으면 미리보기이며, 두 경로 모두 고정 로컬 모델을 사용합니다. v3는 대상 탐색 뒤 실제 제거를 시작하기 전에 모델을 시작·확인합니다. VM 실행 및 확인 절차는 [VM 시험 안내](docs/VM_TEST_GUIDE.md)에 있습니다.
+The release folder includes the pinned model, runtime, and application icon. Running the EXE does not require Python or uv.
 
-## 평가와 기록
+## Scope and safety
+
+- Supports registered Win32/MSI uninstallers and identifiable portable apps. Portable removal targets a dedicated app folder; a standalone EXE directly in Desktop, Downloads, or Programs is handled as a single file.
+- Searches bounded locations including AppData, ProgramData, Temp, Desktop, Downloads, Start Menu shortcuts, and HKCU/HKLM Software registry views.
+- Can assess downloaded EXE, MSI, ZIP, and ISO9660 ISO/IMG installer media as possible leftovers. A downloaded installer is reviewed as a leftover when the request names the app.
+- Rechecks protected locations, other app claims, reparse points, file contents, and changes since observation before deletion.
+- Reports unassessed or unresolved candidates as incomplete cleanup. A completed report does not prove that every possible leftover was found.
+- Deletion is permanent. There is no undo for cleanup actions or changes made by an application's own uninstaller.
+- Service and scheduled-task removal and MSIX/AppX removal are outside the current scope.
+
+Reports, hash-chain audit logs, and scan paths are written under `.local/reports/`, `.local/audit/`, and `.local/scan/` beside the application. For implementation details, see [Architecture](docs/ARCHITECTURE.md). For a disposable VM walkthrough, see the [VM test guide](docs/VM_TEST_GUIDE.md).
+
+## Tests
 
 ```powershell
 $env:PYTHONPATH = 'src'
 uv run --no-project --python 3.13 python -m unittest discover -s tests
-uv run --no-project --python 3.13 python -m uxeval.v3_eval --help
 ```
-
-v3용 콘텐츠 fixture 9개는 `fixtures/cases/v3-content-dev.jsonl`에 별도로 두었습니다. 포터블 앱 폴더를 1차 제거 단위로 바꾸면서 폴더 안 파일은 1차 대상에, 폴더 밖 Temp 파일은 AI 잔여 조사 대상으로 다시 분류했습니다. 이 사례에서 **v3 정답 오라클**의 관찰·제거는 9/9입니다. 최근 설치 매체 탐색·Chrome 설치기 게이트·포터블 경로 식별 수정 전에 수행한 고정 Qwen 실측은 정답 잔여 제거 9/9, 무관한 변경 0건이었습니다. 이 수치를 최신 빌드의 재측정 결과로 해석하면 안 됩니다. 무관한 바로가기 한 건을 남긴 사례는 `incomplete_cleanup`이었고, 불확실 후보 한 건은 삭제하지 않았지만 명시적으로 보류 표시하지는 않았습니다. 이 세트는 개발 중 공개된 작은 진단 자료입니다. 결과와 실행 간 변동은 [평가 문서](docs/EVALUATION.md)와 [실험 기록](docs/EXPERIMENTS.md)에 구분해 기록합니다.
-
-작업별 결과는 `.local/reports/`, 해시 체인 감사 기록은 `.local/audit/`, 경로 로그는 `.local/scan/`에 남습니다. 보고서에는 모델 버전·사용량·실행 시간, 후보 ID, 안전 게이트 결과, 승인과 삭제 결과, 제한 및 오류를 기록합니다. 최종 감사 기록은 보고서 본문 해시를 포함하며 `audit` 명령으로 상태·경보·본문 일치를 확인할 수 있습니다. 모델 프롬프트와 응답 전문은 감사 기록에 넣지 않습니다. `.local/`은 Git 추적 대상이 아닙니다.
-
-## 범위와 한계
-
-- 작업의 기본 시간 예산은 20분이며 탐색 단계 사이에서 확인합니다. 단일 Windows API 호출이나 파일 해시 계산 중에는 즉시 중단할 수 없어 실제 경과시간은 넘을 수 있습니다. MSI 내부 정보 조회는 별도 프로세스에서 최대 5초만 기다립니다. 앱 식별은 최대 10만 항목을 처리합니다. 기존 잔여 조사에는 합계 4만 항목, 바탕화면·Downloads의 공통 파일 목록에는 별도 1만 2천 항목, EXE·MSI·ISO·IMG(ISO9660 형식)·ZIP 내부 정보 검사에는 합계 80개 한도가 있습니다. MSI 조회에는 별도의 12개·20초 총예산도 적용됩니다. 선택된 단일 파일의 삭제용 전체 해시 스냅샷은 512 MiB·30초 한도가 있습니다. 이 한도를 넘는 파일을 자동 삭제하지 않고 미해결 경로와 `incomplete_cleanup`에 기록합니다.
-- 서비스, 예약 작업, MSIX/AppX 제거는 v3 범위 밖입니다. 다른 설치 앱이 소유한 것으로 확인된 항목과 개인 문서·미디어가 든 폴더·포터블 ZIP의 영구 삭제는 게이트가 막습니다. 앱 배포 폴더의 이름이 확인된 설명서 PDF는 예외로 취급합니다. 전용 폴더 안의 포터블 EXE만 부분 삭제하지 않습니다. 파일명을 정확히 요청한 다운로드 설치 파일은 별도의 1차 대상으로 처리할 수 있지만, 앱 이름 요청에서 발견된 설치 파일은 AI 잔여물 조사와 최종 검토를 거칩니다.
-- 모델 판단은 틀릴 수 있습니다. 특히 이름·내용에 앱 이름이 등장하는 무관한 파일이 후보가 될 수 있으므로, 실제 경로와 증거를 검토해야 합니다. 보호 정책과 판정 근거는 [구조 및 안전 경계](docs/ARCHITECTURE.md)에 있습니다.
-- `removed`는 방문한 범위와 지원되는 형식에서 확인한 후보가 처리됐다는 뜻이며 모든 잔여 파일의 부재를 증명하지 않습니다. VM에서 FTK Imager의 정규 제거, Chrome 제거·잔여물 검토, 포터블 앱 전용 폴더의 영구 삭제를 관찰했습니다. 최신 빌드의 정상 동작은 사용자가 관찰했지만 새 보고서·감사 로그로 확인하지 못했습니다. FTK 설치 ISO의 수정 후 결과와 바로가기·레지스트리 정리의 Windows 호환성도 별도 확인이 필요합니다. 부분 삭제 중 오류가 나면 자동 롤백되지 않고 `incomplete_cleanup`으로 남습니다.
