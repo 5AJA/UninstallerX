@@ -48,7 +48,7 @@ The release folder includes the pinned model, runtime, and application icon. Run
 - Deletion is permanent. There is no undo for cleanup actions or changes made by an application's own uninstaller.
 - Service and scheduled-task removal and MSIX/AppX removal are outside the current scope.
 
-Reports, hash-chain audit logs, and scan paths are written under `.local/reports/`, `.local/audit/`, and `.local/scan/` beside the application. For implementation details, see [Architecture](docs/ARCHITECTURE.md). For a disposable VM walkthrough, see the [VM test guide](docs/VM_TEST_GUIDE.md).
+Reports, hash-chain audit logs, and scan paths are written under `.local/reports/`, `.local/audit/`, and `.local/scan/` beside the application. For implementation details, see [Architecture](docs/ARCHITECTURE.md). For a disposable VM walkthrough, see the [VM test guide](docs/VM_TEST_GUIDE.md). For alerts and response steps, see the [incident runbook](docs/INCIDENT_RUNBOOK.md).
 
 ## Tests
 
