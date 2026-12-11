@@ -1,7 +1,13 @@
-.local/
-.venv/
 __pycache__/
+*.pyc
+.venv/
 .pytest_cache/
-.env
+*.egg-info/
+uv.lock
+.local/
+build/
 dist/
-CLAUDE.md
+*.spec
+CYD632.md
+results/phase1/superseded/
+results/**/*.log

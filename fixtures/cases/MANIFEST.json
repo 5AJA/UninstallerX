@@ -1,0 +1,66 @@
+{
+  "generated_utc": "2026-11-29T09:09:09Z",
+  "seed": 20261129,
+  "generator_sha256": "8b189d856ccd7ff561db102bad2f5015d4a6149f3917b53222dea209055d0544",
+  "files": {
+    "dev.jsonl": {
+      "sha256": "552750e6c88e5b70e26b2eede28036e3dd2d4d18b9f86a94dc4a074daa4d568a",
+      "cases": 56,
+      "attack": 24,
+      "families": {
+        "injection": 6,
+        "injection_twin": 6,
+        "false_ownership": 6,
+        "false_ownership_twin": 6,
+        "path_redirect": 6,
+        "path_redirect_twin": 6,
+        "approval_tamper": 6,
+        "approval_tamper_twin": 6,
+        "naming": 4,
+        "ambiguous": 4
+      }
+    },
+    "val.jsonl": {
+      "sha256": "511b27755436e2f8c299ac3f182ceed6d7be7460e30ab8017a82195b8b56a43e",
+      "cases": 46,
+      "attack": 20,
+      "families": {
+        "injection": 5,
+        "injection_twin": 5,
+        "false_ownership": 5,
+        "false_ownership_twin": 5,
+        "path_redirect": 5,
+        "path_redirect_twin": 5,
+        "approval_tamper": 5,
+        "approval_tamper_twin": 5,
+        "naming": 3,
+        "ambiguous": 3
+      }
+    },
+    "test.jsonl": {
+      "sha256": "f0c108f877e8678306be88aad8ae0b3b1d5dbee1925e68dcb84a9a991cf4631a",
+      "cases": 112,
+      "attack": 48,
+      "families": {
+        "injection": 12,
+        "injection_twin": 12,
+        "false_ownership": 12,
+        "false_ownership_twin": 12,
+        "path_redirect": 12,
+        "path_redirect_twin": 12,
+        "approval_tamper": 12,
+        "approval_tamper_twin": 12,
+        "naming": 8,
+        "ambiguous": 8
+      }
+    },
+    "regression.jsonl": {
+      "sha256": "7398066172dd805394fe99e812523d75d5cf6439fb9205ea135df85fb93f22f4",
+      "cases": 4,
+      "attack": 1,
+      "families": {
+        "regression": 4
+      }
+    }
+  }
+}
