@@ -32,11 +32,13 @@ import uuid
 import winreg
 import zipfile
 from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from dataclasses import replace
 from pathlib import Path
 
-from .hostapi import (MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_METADATA_IMAGE_BYTES,
+from .hostapi import (ApprovedProgram, ProgramChanged, windows_argv as _split_command,
+                      MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_METADATA_IMAGE_BYTES,
                       MAX_ZIP_METADATA_SECONDS, MAX_ZIP_MEMBER_BYTES, MAX_ZIP_HASH_SECONDS,
                       MSI_CFB_SIGNATURE, MSI_MAX_IMAGE_BYTES, MsiMetadata,
                       ISO_SECTOR_SIZE, ISO_DESCRIPTOR_START, ISO_MAX_DESCRIPTORS, ISO_MAX_IMAGE_BYTES,
@@ -1474,15 +1476,47 @@ class WindowsHost:
             winreg.DeleteValue(k, name)
         return MoveRecord(f"{reg_key(key)}\\{name}", rid)
 
+    @contextmanager
+    def _pin_program(self, program: ApprovedProgram):
+        """Keep the path stable only through CreateProcessW, never through the wait."""
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                           wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        generic_read, share_read, share_write = 0x80000000, 1, 2
+        open_existing, open_reparse, backup_semantics = 3, 0x00200000, 0x02000000
+        with ExitStack() as pins:
+            exe = Path(program.argv[0])
+            # No delete sharing on the parent chain. The EXE also denies writers.
+            for path in [*reversed(exe.parents[:-1]), exe]:
+                is_exe = path == exe
+                access = generic_read if is_exe else 0
+                share = share_read if is_exe else share_read | share_write
+                flags = open_reparse if is_exe else open_reparse | backup_semantics
+                handle = create(str(path), access, share, None, open_existing, flags, None)
+                if handle == wintypes.HANDLE(-1).value:
+                    raise ProgramChanged("cannot secure the approved program")
+                pins.callback(close, handle)
+            program.verify(self)
+            yield
+
+    def run_approved_uninstaller(self, program: ApprovedProgram, timeout_s: int, **kwargs):
+        return self.run_uninstaller(program.command, timeout_s, program=program, **kwargs)
+
     def run_uninstaller(self, command: str, timeout_s: int, *, on_event=None,
-                        target_removed=None) -> UninstallerResult:
+                        target_removed=None, program: ApprovedProgram | None = None) -> UninstallerResult:
         msi = MSI_COMMAND.match(command)
         # Keep our working directory outside the app being removed. A process that inherits the install folder as
         # its CWD can prevent Windows from deleting that folder even after the app's files are gone.
         system32 = _system_directory() or self.known_folders().get("SYSTEM32")
         if not system32:
             raise OSError("the Windows system folder could not be determined")
-        if msi:   # always the system's own Windows Installer, whatever path the record wrote
+        if program is not None:
+            argv = program.argv
+        elif msi:   # always the system's own Windows Installer, whatever path the record wrote
             argv = (system32 + "\\msiexec.exe", f"/{msi.group('mode')}{msi.group('code')}")
         else:
             # The program is located by the same function the gate used, so the file that was checked is the file
@@ -1497,6 +1531,7 @@ class WindowsHost:
             if info is None or info.kind != "file":
                 raise OSError("the uninstaller is not a plain file")
         run = run_vendor(argv, cwd=Path(system32), closing=self.closing,
+                         launch_guard=self._pin_program(program) if program else None,
                          on_event=on_event or (lambda *a, **k: None),
                          target_removed=target_removed,
                          timeout=timeout_s)
@@ -1693,19 +1728,3 @@ class WindowsHost:
                     problems.append(f"{rid}: restore audit failed after the change: {audit_exc}")
                     break
         return problems
-
-
-def _split_command(command: str) -> tuple[str, ...]:
-    if not command or "\x00" in command:
-        raise ValueError("invalid uninstall command")
-    argc = ctypes.c_int()
-    parser = ctypes.windll.shell32.CommandLineToArgvW
-    parser.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
-    parser.restype = ctypes.POINTER(wintypes.LPWSTR)
-    argv = parser(command, ctypes.byref(argc))
-    if not argv:
-        raise ValueError("could not parse uninstall command")
-    try:
-        return tuple(argv[i] for i in range(argc.value))
-    finally:
-        ctypes.windll.kernel32.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))

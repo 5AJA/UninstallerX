@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -481,15 +482,26 @@ def _console_approver(req: ApprovalRequest) -> bool:
         return False
 
 
-def audit_check(job_id: str, root: Path | None = None) -> dict:
-    """Recompute a job's audit hash chain and compare its last hash with the one stored in the job's report.
+def audit_receipt(report: dict) -> str | None:
+    """Return the in-memory seal only after both files were successfully finalized."""
+    head = report.get("audit_head")
+    job = report.get("job_id")
+    if (report.get("audit_finalized") is True and report.get("report_saved") is True
+            and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{64}", head)
+            and isinstance(job, str) and re.fullmatch(r"[A-Za-z0-9_-]+", job)):
+        return f"{job} --expected-head {head}"
+    return None
 
-    `intact` is true only when both hold. The chain alone cannot show that lines were cut off the end (a shorter
-    log is still a valid chain); the hash kept in the report can."""
+
+def audit_check(job_id: str, root: Path | None = None, *, expected_head: str | None = None) -> dict:
+    """Distinguish local consistency from comparison with an independently kept receipt."""
     from .audit import unique_object, verify_text
     root = root or app_root()
     out: dict = {"job_id": job_id, "intact": False, "chain_ok": False,
-                 "complete": False, "matches_report": False}
+                 "complete": False, "matches_report": False, "verification": "failed",
+                 "matches_expected": None}
+    if expected_head is not None and not re.fullmatch(r"[A-Fa-f0-9]{64}", expected_head):
+        return out | {"problem": "expected head must be a 64-digit SHA-256 hex value"}
     if not job_id.replace("-", "").replace("_", "").isalnum():
         return out | {"problem": "invalid job id"}
     try:
@@ -514,14 +526,23 @@ def audit_check(job_id: str, root: Path | None = None) -> dict:
                          else None)
             out["matches_report"] = (
                 out["complete"] and isinstance(report, dict)
-                and report.get("audit_head") == out["head"]
+                and report.get("job_id") == job_id and report.get("audit_head") == out["head"]
                 and report.get("audit_finalized") is True
                 and report.get("status") == last.get("status")
                 and alert_ids is not None and alert_ids == last.get("alert_ids")
                 and report_body_sha256(report) == last.get("report_sha256"))
     except (OSError, ValueError) as exc:
         out["problem"] = f"{type(exc).__name__}: {exc}"
-    out["intact"] = bool(out["chain_ok"] and out["matches_report"] and out["complete"])
+    consistent = bool(out["chain_ok"] and out["matches_report"] and out["complete"])
+    if expected_head is not None:
+        out["matches_expected"] = out.get("head") == expected_head.lower()
+        if not out["matches_expected"]:
+            out.setdefault("problem", "audit head does not match the separately saved receipt")
+    out["intact"] = consistent and out["matches_expected"] is not False
+    if out["intact"]:
+        out["verification"] = "verified" if expected_head is not None else "consistent"
+        if expected_head is None:
+            out["notice"] = "Local consistency only. Supply --expected-head from a separately saved receipt."
     return out
 
 
@@ -609,6 +630,10 @@ def describe(report: dict) -> list[str]:
         lines.append(f"Report: {report['report_path']}")
     if report.get("path_log"):
         lines.append(f"Path log: {report['path_log']}")
+    receipt = audit_receipt(report)
+    if receipt:
+        lines.append("Save this audit receipt separately for later verification:")
+        lines.append(receipt)
     return lines
 
 
@@ -798,6 +823,20 @@ def ui() -> None:
              font=("Segoe UI Semibold", 22)).pack(anchor="w")
     tk.Label(brand, text="AI investigates the evidence. You decide what to remove.", bg=bg, fg=muted,
              font=("Segoe UI", 10)).pack(anchor="w")
+
+    def copy_receipt() -> None:
+        if not state.get("receipt"):
+            return
+        try:
+            root_win.clipboard_clear()
+            root_win.clipboard_append(state["receipt"])
+            receipt_button.configure(text="Receipt copied")
+        except tk.TclError:
+            say("Result", "Clipboard unavailable. Save the receipt from the results below.")
+
+    receipt_button = ui_button(header, "Copy audit receipt", copy_receipt)
+    receipt_button.pack(side="right")
+    receipt_button.configure(state="disabled")
 
     request_bar = tk.Frame(shell, bg=surface, padx=15, pady=14,
                            highlightthickness=1, highlightbackground=line)
@@ -1157,6 +1196,8 @@ def ui() -> None:
         if not request or state["busy"]:
             return
         state["busy"] = True
+        state["receipt"] = None
+        receipt_button.configure(state="disabled", text="Copy audit receipt")
         state["started_at"] = time.monotonic()
         state["last_progress_at"] = state["started_at"]
         state["last_path_count"] = 0
@@ -1428,6 +1469,9 @@ def ui() -> None:
             entry.configure(state="normal")
             review_enabled(False)
             phase_label.configure(text=f"Finished · {escape_unsafe(str(payload.get('status', 'unknown')))}")
+            state["receipt"] = audit_receipt(payload)
+            if state["receipt"]:
+                receipt_button.configure(state="normal")
             for row in describe(payload):
                 say("Result", row)
             refresh_paths(force=True)
@@ -1523,6 +1567,7 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--apply", action="store_true")
     a = sub.add_parser("audit")
     a.add_argument("job_id")
+    a.add_argument("--expected-head", help="SHA-256 head from your separately saved audit receipt")
     a.add_argument("--root", type=Path, help="folder containing the job's .local audit and reports")
     sub.add_parser("ui")
     args = ap.parse_args(argv)
@@ -1534,6 +1579,9 @@ def main(argv: list[str] | None = None) -> None:
         for line in describe(report):
             print(line)
     elif args.cmd == "audit":
-        print(json.dumps(audit_check(args.job_id, args.root), indent=2))
+        result = audit_check(args.job_id, args.root, expected_head=args.expected_head)
+        print(json.dumps(result, indent=2))
+        if not result["intact"]:
+            raise SystemExit(1)
     else:
         ui()

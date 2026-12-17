@@ -15,7 +15,7 @@ from .approval import ApprovalRequest, Approver
 from .audit import AuditError, AuditLog, report_body_sha256
 from .discovery import Candidate, Chooser, collect, identify, safe_text
 from .gate import RESIDUAL_ROOTS, Action, AppContext, Gate
-from .hostapi import Host, is_within, name_of, norm_path, parent, path_key, split_command
+from .hostapi import Host, ProgramChanged, is_within, name_of, norm_path, parent, path_key, split_command
 from .names import (compact, escape_unsafe, related, request_literal, request_name, request_tied, vendor_matches)
 
 MAX_BATCH = 10   # targets shown in one approval; a longer list is split so that every line stays readable
@@ -315,6 +315,9 @@ class Pipeline:
                 row = {"op": a.op, **public, "stage": a.stage, "source": a.source, "guards": guards,
                        "approved": None, "executed": False, "error": None, "_action": a}
                 if a.op == "run_uninstaller":
+                    if a.program is not None:
+                        row["program_sha256"] = a.program.snapshot.digest
+                        row["program_identity"] = list(a.program.snapshot.identity)
                     cand = ctx.candidate
                     row["candidate_id"] = cand.cid
                     row["candidate_name"] = compact(cand.name)
@@ -336,9 +339,14 @@ class Pipeline:
                 app = safe_text(ctx.candidate.name)
                 display = (f"{title} - {app}\n" + "\n".join(targets) + (f"\nWarning: {warning}" if warning else "")
                            + (f"\nNote: {note}" if note else ""))
+                programs = [r["_action"].program for r in batch if r["_action"].program is not None]
+                for program in programs:
+                    display += f"\nProgram: {program.argv[0]}\nSHA-256: {program.snapshot.digest}"
                 ok = bool(approver(ApprovalRequest(f"{title} - {app}", targets, display, warning)))
                 audit.write("approval", title=title, targets=[r["target"] for r in batch], approved=ok,
                             warning=warning,
+                            programs=[{"sha256": p.snapshot.digest, "identity": list(p.snapshot.identity)}
+                                      for p in programs],
                             command_sha256=[r["command_sha256"] for r in batch if "command_sha256" in r])
                 for r in batch:
                     r["approved"] = ok
@@ -401,8 +409,13 @@ class Pipeline:
                     # one signal, so it stays on the ordinary process-monitoring and post-run verification path.
                     return bool(cand.exe and self._record_gone(cand, host) and host.stat(cand.exe) is None)
 
-                result = host.run_uninstaller(a.target, min(self.limits.uninstaller_timeout, remaining),
-                                              on_event=on_event, target_removed=target_removed)
+                timeout = min(self.limits.uninstaller_timeout, remaining)
+                if a.program is not None:
+                    result = host.run_approved_uninstaller(a.program, timeout, on_event=on_event,
+                                                           target_removed=target_removed)
+                else:
+                    result = host.run_uninstaller(a.target, timeout, on_event=on_event,
+                                                  target_removed=target_removed)
                 row["exit_code"] = result.exit_code
                 row["started"] = bool(getattr(result, "started", True))
                 row["active_processes"] = getattr(result, "active_processes", 0)
@@ -438,6 +451,14 @@ class Pipeline:
                 audit.write("outcome", op=a.op, **public, ok=True, error=row["error"])
         except AuditError:
             raise
+        except ProgramChanged:
+            row["error"] = "approved uninstaller could not be verified at launch"
+            row["run_state"] = "launch_failed"
+            report["uninstaller_failed"] = True
+            alert = {"id": "UX-APPROVAL-TARGET-CHANGED", "target": public["target"], "reason": row["error"]}
+            report["alerts"].append(alert)
+            audit.write("recheck_failed", op=a.op, **public, verdicts=[("program_identity", "deny")])
+            audit.write("alert", **alert)
         except OSError as exc:
             if a.op == "run_uninstaller":
                 if row.get("started"):

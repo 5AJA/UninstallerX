@@ -21,7 +21,7 @@ import time
 import zipfile
 from dataclasses import dataclass, field, replace
 
-from .hostapi import (MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_METADATA_IMAGE_BYTES,
+from .hostapi import (ApprovedProgram, MSI_COMMAND, MAX_ZIP_ARCHIVE_BYTES, MAX_ZIP_METADATA_IMAGE_BYTES,
                       MAX_ZIP_METADATA_SECONDS, MAX_ZIP_MEMBER_BYTES, MAX_ZIP_HASH_SECONDS,
                       MSI_CFB_SIGNATURE, MSI_MAX_IMAGE_BYTES, MsiMetadata,
                       ISO_SECTOR_SIZE, ISO_DESCRIPTOR_START, ISO_MAX_DESCRIPTORS, ISO_MAX_IMAGE_BYTES,
@@ -690,6 +690,10 @@ class MemoryHost:
         rid = f"{job_id}-{next(self._ids)}"
         self._recovery[rid] = ["value", reg_key(key), backup, kind]
         return MoveRecord(f"{reg_key(key)}\\{name}", rid)
+
+    def run_approved_uninstaller(self, program: ApprovedProgram, timeout_s: int, **kwargs):
+        program.verify(self)
+        return self.run_uninstaller(program.command, timeout_s, **kwargs)
 
     def run_uninstaller(self, command: str, timeout_s: int, *, on_event=None,
                         target_removed=None) -> UninstallerResult:

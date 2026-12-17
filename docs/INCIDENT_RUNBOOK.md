@@ -7,14 +7,15 @@ UninstallerX runs on a single Windows machine. Alerts are shown in the result vi
 - The job ID links `.local/audit/job-<id>.jsonl`, `.local/reports/job-<id>.json`, and `.local/scan/job-<id>.jsonl` beside the application.
 - Keep copies of the audit log, report, scan log, relevant screenshots, and the pre-run VM snapshot or backup before restoring or repeating a test.
 - Review `status`, `alerts`, `actions`, `report_saved`, and `audit_finalized` in the report. An `executed` event records an attempted host call; use the action outcome and final status to establish what changed.
-- From a source checkout, check the audit chain and report consistency with:
+- At job completion, use **Copy audit receipt** and save the job ID and SHA-256 head separately from the application folder, preferably outside the VM. A missing receipt means verification against an independent value is unavailable.
+- From a source checkout, set `$jobId` and `$expectedHead` from that saved receipt. Set `$appRoot` to the folder containing the job's `.local` directory.
 
 ```powershell
 $env:PYTHONPATH = 'src'
-uv run --no-project --python 3.13 python -m uninstallerx audit $jobId --root $appRoot
+uv run --no-project --python 3.13 python -m uninstallerx audit $jobId --root $appRoot --expected-head $expectedHead
 ```
 
-`$appRoot` is the folder containing the job's `.local` directory, such as the release EXE folder. The release EXE opens the UI; use the source checkout for this audit command. A failed audit check must be recorded, not silently repaired.
+The release EXE opens the UI. Use the source checkout for this command. A result of **verified** means the chain, report and saved head agree. Without the optional expected head, **consistent** means only that the local files agree. A **failed** result exits with code 1. Preserve both files and the original receipt, document the mismatch, and notify the team. Never replace the saved value with one read from the files under review. The separate scan log is outside the receipt.
 
 ## First 15 minutes: unexpected deletion or unauthorized change
 
@@ -34,7 +35,7 @@ uv run --no-project --python 3.13 python -m uninstallerx audit $jobId --root $ap
 
 **Where to check:** The result view, `alerts` in the report, and `alert` / `recheck_failed` events in the audit log.
 
-**First 15 minutes:** Stop repeat attempts. Preserve evidence and run the audit check above. Compare the `approval` event with `recheck_failed` and inspect `actions` because another approved action may already have run. Do not directly launch a changed uninstaller or manually remove the target. If an earlier action caused damage, use the unexpected-deletion procedure above.
+**First 15 minutes:** Stop repeat attempts. Preserve evidence and run the audit check above. Check the approved EXE digest and file identity in the approval event where available. Compare the `approval` event with `recheck_failed` and inspect `actions` because another approved action may already have run. Do not directly launch a changed uninstaller or manually remove the target. If an earlier action caused damage, use the unexpected-deletion procedure above.
 
 **Resume only after:** The target change is explained and a new request receives fresh target review and approval.
 

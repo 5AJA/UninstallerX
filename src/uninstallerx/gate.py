@@ -6,13 +6,14 @@ that record, the files in its folders and the names of those files.
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
 from .discovery import PORTABLE_AREAS, Candidate, _downloaded_installer, _record_candidate, record_claims, record_files
-from .hostapi import (MAX_ZIP_HASH_BYTES, MAX_ZIP_MEMBER_BYTES, MSI_COMMAND, Host, alias_problem, is_within,
+from .hostapi import (ApprovedProgram, windows_argv, MAX_ZIP_HASH_BYTES, MAX_ZIP_MEMBER_BYTES, MSI_COMMAND, Host, alias_problem, is_within,
                       looks_short, name_of, norm_path, parent, path_key, split_command)
-from .names import (RESERVED, UNSAFE, compact, distribution_name_match, escape_unsafe, names_under_vendor, related, reserved_entry, same_vendor,
+from .names import (RESERVED, UNSAFE, compact, distribution_name_match, escape_unsafe, names_under_vendor, product_folder, related, reserved_entry, same_vendor,
                     vendor_matches)
 
 RESIDUAL_ROOTS = ("APPDATA", "LOCALAPPDATA", "LOCALLOW", "PROGRAMDATA", "TEMP")
@@ -46,7 +47,6 @@ INTERPRETERS = {
     "expand", "extrac32", "makecab", "esentutl", "runas", "psexec", "psexec64", "mavinject", "msxsl", "dotnet",
     "csc", "vbc", "jsc", "infdefaultinstall", "presentationhost", "syncappvpublishingserver", "tar", "winget",
     "verclsid", "mmc", "dllhost", "svchost", "msconfig", "sdelete", "sdelete64", "wt", "openssh", "rundll"}
-_ABS = re.compile(r"(?i)\b[a-z]:\\[^\"]*")
 _UNC = re.compile(r"\\\\[^\\\s\"]")
 _URL = re.compile(r"(?i)\b(?:https?|ftp|file)://")
 _PARENT_REF = re.compile(r"(?:^|[\\/\s\"=:])\.\.(?:[\\/\s\"]|$)")
@@ -64,6 +64,7 @@ class Action:
     observation_id: str | None = None
     snapshot: object | None = None
     view: str = "64"
+    program: ApprovedProgram | None = None
 
     def value_ref(self) -> tuple[str, str]:
         if self.key is not None and self.name is not None:
@@ -94,6 +95,35 @@ class AppContext:
     def vendor_names(self) -> set[str]:
         """Names that count as this app directly below its publisher's folder or key."""
         return self.names | names_under_vendor(self.trusted_raw, self.publisher, self.wanted)
+
+
+def cache_record(host: Host, path: str, expected, ctx: AppContext, *, named_file: bool) -> bool:
+    """An opaque AppData file needs a complete, unambiguous cache record of its own."""
+    if expected is None or not 0 < expected.size <= 4096 or not ctx.publisher:
+        return False
+    try:
+        data = host.read_file_excerpt(path, expected=expected, limit=expected.size)
+        if data.offset or data.bytes_read != expected.size or data.encoding == "ascii-strings" or "\ufffd" in data.text:
+            return False
+        if named_file:
+            fields = re.fullmatch(r"cache owner\s*[:=]\s*([^;\r\n]+);\s*(?:vendor|publisher)\s*[:=]\s*([^;\r\n]+)",
+                                  data.text.strip(), re.IGNORECASE)
+            if fields:
+                return (fields[1].strip().casefold() in {n.casefold() for n in ctx.trusted_raw}
+                        and fields[2].strip().casefold() == ctx.publisher.casefold())
+        # Preserve duplicate keys and reject extra fields, including conflicting owner declarations.
+        pairs = json.loads(data.text, object_pairs_hook=tuple)
+        if not isinstance(pairs, tuple) or len(pairs) != 3:
+            return False
+        record = dict(pairs)
+        if record.keys() != {"application", "publisher", "kind"} or not all(
+                isinstance(v, str) and not UNSAFE.search(v) for v in record.values()):
+            return False
+        return (record["kind"].casefold() == "cache" and
+                record["application"].casefold() in {n.casefold() for n in ctx.trusted_raw} and
+                record["publisher"].casefold() == ctx.publisher.casefold())
+    except (OSError, ValueError, RecursionError):
+        return False
 
 
 def verdict(name: str, ok: bool, reason: str, warn: bool = False) -> dict:
@@ -574,12 +604,18 @@ class Gate:
                 return verdict("scope", False, "outside bounded app-data depth or in a shared system entry")
             if len(rel) > 4 and not self._derived_appdata_descendant(t, ctx, observed, observations):
                 return verdict("scope", False, "outside bounded app-data depth or in a shared system entry")
-            if key == "TEMP" and len(rel) == 1 and getattr(observed, "kind", None) == "dir" and \
-                    not related(rel[0], ctx.names) and not getattr(observed, "direct_content", False):
+            if key == "TEMP" and getattr(observed, "kind", None) == "dir" and \
+                    not product_folder(rel[0], ctx.names) and not getattr(observed, "direct_content", False):
                 return verdict("scope", False,
                                "opaque Temp folder has no independent app ownership marker")
-            if getattr(observed, "kind", None) == "file":
-                app_folder = any(related(part, ctx.names) for part in rel[:-1])
+            if key != "TEMP":
+                is_file = getattr(observed, "kind", None) == "file"
+                folders = rel[:-1] if is_file else rel
+                if not self.appdata_product(folders, ctx) and not (
+                        is_file and self.appdata_cache(t, folders, observed.snapshot, ctx)):
+                    return verdict("scope", False, "no independent ownership evidence for this app-data entry")
+            elif getattr(observed, "kind", None) == "file":
+                app_folder = len(rel) > 1 and product_folder(rel[0], ctx.names)
                 if not app_folder and not getattr(observed, "direct_content", False):
                     return verdict("scope", False, "opaque shared-location file has only a mention, not an app ownership marker")
             other = self._other_claim(t, ctx, inside_only=False)
@@ -587,6 +623,22 @@ class Gate:
                 return verdict("scope", False, "claimed by another installed app: " + escape_unsafe(other)[:60])
             return verdict("scope", True, f"observed entry in {key.lower()}")
         return verdict("scope", False, "outside bounded residual, shortcut and portable archive locations")
+
+    def appdata_product(self, parts: list[str], ctx: AppContext) -> int:
+        """Number of path components identifying the product from a trusted root."""
+        if len(parts) >= 2 and vendor_matches(parts[0], ctx.publisher) and product_folder(parts[1], ctx.vendor_names):
+            return 0 if self._other_owner(parts[1], ctx, under_vendor=True) else 2
+        if parts and product_folder(parts[0], ctx.names):
+            return 0 if self._other_owner(parts[0], ctx, under_vendor=False) else 1
+        return 0
+
+    def appdata_cache(self, path: str, parts: list[str], expected, ctx: AppContext) -> bool:
+        named = not parts and self.appdata_product([name_of(path)], ctx) == 1
+        if not parts and not named:
+            return False
+        if not cache_record(self.host, path, expected, ctx, named_file=named):
+            return False
+        return not any(self._other_owner(part, ctx, under_vendor=True) for part in parts)
 
     def _derived_appdata_descendant(self, target: str, ctx: AppContext, observed,
                                     observations: dict[str, object]) -> bool:
@@ -627,11 +679,7 @@ class Gate:
             rel = source[len(norm_path(root)):].strip("\\").split("\\")
             if reserved_entry(rel[:min(2, len(rel))]):
                 return False
-            if len(rel) == 1 and related(rel[0], ctx.names):
-                return True
-            if len(rel) == 2 and vendor_matches(rel[0], ctx.publisher) and \
-                    related(rel[1], ctx.vendor_names):
-                return True
+            return self.appdata_product(rel, ctx) == len(rel)
         return False
 
     def _delete_registry_scope(self, a: Action, ctx: AppContext) -> dict:
@@ -871,6 +919,35 @@ class Gate:
                            "with the app", warn=True)
         return verdict("contents", True, "no documents found in the folder")
 
+    def _argument_problem(self, arg: str, install: str) -> str | None:
+        """Interpret each Windows argument separately, including option values."""
+        if _URL.search(arg) or _UNC.search(arg.replace("/", "\\")):
+            return "uninstall arguments name a network location"
+        if _PARENT_REF.search(arg) or "%" in arg or '"' in arg:
+            return "uninstall arguments use a parent folder, variable or ambiguous quoting"
+        switch = re.fullmatch(r"(?:--?|/)[\w.-]+(?:[=:](.*))?", arg)
+        if switch and switch[1] is None:
+            if arg.startswith("/") and arg.casefold() not in {
+                    "/s", "/silent", "/verysilent", "/u", "/uninstall", "/remove", "/q", "/quiet",
+                    "/norestart", "/suppressmsgboxes", "/noconfirm", "/noicons", "/log", "/sp-"}:
+                return "uninstall argument is ambiguous between a switch and a rooted path"
+            return None
+        value = (switch[1] if switch else arg).strip()
+        if not any(c in value for c in "\\/:"):
+            return None
+        if not re.match(r"^[A-Za-z]:[\\/]", value):
+            return "uninstall arguments contain an unresolved path"
+        path = norm_path(value)
+        if not is_within(path, install) or alias_problem(path) or looks_short(path):
+            return "uninstall arguments name a path outside the verified install folder or an alias"
+        while True:
+            item = self.host.stat(path)
+            if item is not None and item.kind == "junction":
+                return "uninstall argument crosses a junction"
+            if path_key(path) == path_key(install):
+                return None
+            path = parent(path)
+
     def _uninstaller(self, a: Action, ctx: AppContext) -> dict:
         rec = ctx.candidate.record
         m = MSI_COMMAND.match(a.target)
@@ -931,17 +1008,21 @@ class Gate:
         if program_name(exe) in INTERPRETERS:
             return verdict("uninstaller", False, "the uninstaller is a command interpreter or system tool, not an "
                            "uninstaller")
-        slashed = args.replace("/", "\\")   # `//server/share` and `C:/Users` are the same places written with `/`
-        if _URL.search(args) or _UNC.search(slashed):
-            return verdict("uninstaller", False, "uninstall arguments name a network location")
-        if _PARENT_REF.search(args) or "%" in args:
-            return verdict("uninstaller", False, "uninstall arguments use a parent folder (..) or a variable (%)")
-        for path in _ABS.findall(slashed):
-            try:
-                if not is_within(norm_path(path.strip().rstrip('"')), ctx.install_dir):
-                    return verdict("uninstaller", False, "uninstall arguments name a path outside the install folder")
-            except ValueError:
-                return verdict("uninstaller", False, "uninstall arguments contain an invalid path")
+        try:
+            argv = (exe, *windows_argv("x " + args)[1:])
+            for arg in argv[1:]:
+                problem = self._argument_problem(arg, ctx.install_dir)
+                if problem:
+                    return verdict("uninstaller", False, problem)
+            snap = self.host.path_snapshot(exe)
+        except (OSError, ValueError):
+            return verdict("uninstaller", False, "cannot verify uninstall arguments or program identity")
+        if snap is None or snap.kind != "file" or not snap.digest:
+            return verdict("uninstaller", False, "cannot verify the uninstaller file")
+        program = ApprovedProgram(a.target, argv, snap)
+        if a.program is not None and a.program != program:
+            return verdict("uninstaller", False, "the approved uninstaller file or arguments changed")
+        a.program = program
         pe = self.host.pe_info(exe, signature=True)
         signer = pe.signed_by if pe else None
         if pe is not None and program_name(pe.original_name) in INTERPRETERS:
