@@ -22,6 +22,53 @@ def context(host):
 
 
 class V3GateTests(unittest.TestCase):
+    def test_appdata_scope_requires_own_evidence_even_for_a_selected_item(self):
+        host, *_ = installed_host()
+        _, gate, ctx = context(host)
+        root = host.known_folders()["APPDATA"]
+        for suffix in (r"\OrbitStudio-Research", r"\OrbitStudio.Other", r"\OrbitStudio (Notes)",
+                       r"\OtherProduct\OrbitStudio", r"\OtherProduct\memo.txt"):
+            path = root + suffix
+            with self.subTest(suffix=suffix):
+                kind = "file" if path.endswith(".txt") else "dir"
+                host.add_file(path if kind == "file" else path + r"\state.dat", "Orbit Studio")
+                snapshot = host.path_snapshot(path, deep=True)
+                obs = Observation("R1", path, kind, snapshot, "APPDATA", direct_content=True,
+                                  model_evidence=("ER1",))
+                action = Action("delete_path", path, "residual", "model_observed",
+                                observation_id=obs.id, snapshot=snapshot)
+                guards = gate.check_v3(action, ctx, {obs.id: obs})
+                self.assertTrue(any(g["name"] == "scope" and g["verdict"] == "deny" for g in guards))
+
+    def test_opaque_appdata_cache_requires_one_complete_unambiguous_record(self):
+        host, *_ = installed_host()
+        _, gate, ctx = context(host)
+        path = host.known_folders()["APPDATA"] + r"\SharedStore\data.json"
+        record = '{"application":"Orbit Studio","publisher":"Silverline Labs","kind":"cache"}'
+        for value, accepted in ((record, True), (record + " " * 5000, False),
+                                (record[:-1] + ',"owner":"Other"}', False),
+                                (record[:-1] + ',"kind":"cache"}', False),
+                                (record.replace("Silverline Labs", "Other"), False)):
+            with self.subTest(length=len(value), accepted=accepted):
+                host.add_file(path, value)
+                self.assertEqual(gate.appdata_cache(path, ["SharedStore"], host.file_stamp(path), ctx), accepted)
+
+    def test_uninstaller_paths_and_switches_are_checked_as_individual_arguments(self):
+        host, *_ = installed_host()
+        candidate, gate, ctx = context(host)
+        command = candidate.record.values["UninstallString"]
+        for argument in (r"\Shared\data", r'/D="\Shared\data"', r'--output:\Shared\data',
+                         r"/Shared/data", r"C:relative", r"/unknown.file"):
+            with self.subTest(argument=argument):
+                action = Action("run_uninstaller", command + " " + argument, "uninstall")
+                self.assertEqual(gate.check(action, ctx)[-1]["verdict"], "deny")
+                self.assertIsNone(action.program)
+        filename = ctx.install_dir + r"\setup.dat"
+        host.add_file(filename, "setup")
+        action = Action("run_uninstaller", command + f' /S --uninstall --system-level "{filename}"', "uninstall")
+        self.assertNotEqual(gate.check(action, ctx)[-1]["verdict"], "deny")
+        self.assertEqual(action.program.argv[1:], ("/S", "--uninstall", "--system-level", filename))
+
     def test_opaque_temp_role_folder_needs_independent_owner_marker(self):
         host, _exe, _owned, _unrelated = installed_host()
         path = r"C:\Users\fixture\AppData\Local\Temp\Orbit Cache 01"

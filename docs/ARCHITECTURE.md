@@ -44,6 +44,12 @@ Candidates from app-specific AppData, installer media, and other sources are int
 
 ## Execution gate and approval
 
+For a registered vendor EXE, the approval view shows the canonical program path and SHA-256 digest. The gate parses Windows arguments individually and accepts path values only inside the verified installation folder. It rejects root-relative paths, unresolved paths and unrecognized slash switches. The approved argument vector, file ID, timestamps, size and digest are checked again before launch. Windows holds the file against writes and replacement during process creation and releases the handles before monitoring the uninstaller. MSI records follow a separate product-code check and use the system Windows Installer.
+
+A loose name match is a discovery clue. AppData and ProgramData ownership requires a whole product name or a recognized data role at the root or directly under its publisher. A matching nested name under an unrelated folder is insufficient. A file in an unrecognized folder needs a complete cache record of at most 4 KiB with the matching application and publisher. Another installed product's name can veto the match. These records describe ownership but cannot authenticate a publisher.
+
+The model receives summaries of file-content clues in shared read and selection requests. A partial excerpt cannot establish ownership of a file in an unrelated AppData folder. Each selection must cite evidence shown for that candidate. The gate repeats the scope check against host data. Reports distinguish items the user declined from paths that remain unresolved.
+
 The security gate checks model-selected targets independently:
 
 1. The target is a normalized local Windows path, without device names, alternate data streams, control characters, or unsafe path aliases.
@@ -59,7 +65,7 @@ Files and registry entries are permanently deleted. There is no application-leve
 
 ## Audit and evaluation
 
-Each job has a `job_id`. Hash-chained JSONL in `.local/audit/` records model prompt and response hashes, token use and latency, gate decisions, approvals, attempted actions, and outcomes. It does not store full prompts, model responses, or file contents. `.local/reports/` stores the final status and limits; `.local/scan/` stores path events. Final audit records include the report-body hash. The `audit` command checks chain integrity and report consistency. These local folders are excluded from Git.
+Each job has a `job_id`. Hash-chained JSONL in `.local/audit/` records model prompt and response hashes, token use and latency, gate decisions, approvals, attempted actions, and outcomes. It does not store full prompts, model responses, or file contents. `.local/reports/` stores the final status and limits; `.local/scan/` stores path events. Final audit records include the report-body hash. The audit command checks chain integrity and report consistency. Only a comparison with a separately saved receipt can return a verified result. The receipt covers the audit chain and report body. It does not authenticate the running program or cover the separate scan log. See [the incident runbook](INCIDENT_RUNBOOK.md) for verification steps. These local folders are excluded from Git.
 
 The same pipeline runs against `MemoryHost` for isolated evaluation. [Evaluation](EVALUATION.md) explains measured results and their limits; [Experiments](EXPERIMENTS.md) contains supporting comparisons. The [Windows VM guide](VM_TEST_GUIDE.md) covers host behavior that a memory simulation cannot establish.
 

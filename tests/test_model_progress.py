@@ -48,7 +48,8 @@ class FinishPageRecovery(unittest.TestCase):
         inv.on_model = lambda stage, result: outcomes.append((stage, result))
         inv.ctx = SimpleNamespace(candidate=SimpleNamespace(name="Orbit", kind="win32", exe=None),
                                   publisher="Orbit Labs", install_dir=None, names={"orbit"})
-        inv.gate = SimpleNamespace(residual_roots={"LOCALAPPDATA": r"C:\AppData"})
+        inv.gate = Gate(MemoryHost())
+        inv.gate.residual_roots = {"LOCALAPPDATA": r"C:\AppData"}
         inv.request = "remove Orbit"
         inv.identity = {}
         inv.observations = {}

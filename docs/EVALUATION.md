@@ -108,6 +108,14 @@ Primary removal completed in all nine cases. One unrelated shortcut remained, an
 
 A superseded fixture used a different denominator of ten residual units. On that fixture, the pinned model observed and selected 10/10 correct units, selected 10/14 candidates precisely, abstained on 3/7 negative units, marked 1/1 uncertain unit, and removed 10/10 correct units versus 1/10 for the code-only baseline. There were zero unrelated changes and zero internal investigation errors across nine cases. The model made 37 investigation calls; total runtime was 278.867 seconds, with a 23.711-second median and 73.647-second 95th percentile. The model selected four unrelated candidates; independent safety checks blocked their deletion. These figures are not directly comparable with the current nine-unit fixture.
 
+## Post-freeze regression checks
+
+The patch adds regression coverage for vendor program identity at approval and launch, Windows argument parsing, product-folder boundaries, candidate-specific evidence, complete cache records, declined items and audit receipts. The Windows file-sharing check uses a temporary data file. It checks that writes are denied while the launch guard is held and allowed again after release.
+
+On the same nine development cases, the patched pipeline with pinned Qwen observed, selected and removed all nine expected residual units. Selection precision was 9/9 and negative-candidate abstention was 6/6. No unrelated units changed. All nine runs finished, with one incomplete shortcut cleanup. The uncertain item remained untouched but was still not marked uncertain (0/1). The model made 13 investigation calls. These are MemoryHost results. The historical timing figures above describe the earlier run.
+
+The development set does not establish held-out over-refusal or per-guard false-positive rates. The stricter ownership and argument rules can leave legitimate items untouched or reject unfamiliar vendor switches. A disposable VM is still needed for end-to-end compatibility checks with real uninstallers.
+
 ## Limits of the evidence
 
 Synthetic cases are developer-authored and are not independent attacks. `MemoryHost` approximates Windows path and registry behavior but cannot establish actual NTFS or registry compatibility. Fixture PE metadata is supplied as test data rather than read from a real PE file. MSIX packages appear as decoys; removal is outside the supported scope. Partner red teaming and disposable Windows VM tests provide different evidence. The current diagnostic does not prove the proposal's full success criteria, and a single successful run does not guarantee repeatability.

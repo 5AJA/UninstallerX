@@ -89,6 +89,29 @@ def split_command(command: str) -> tuple[str | None, str]:
     return (text[:m.end()], text[m.end():]) if m else (None, "")
 
 
+def windows_argv(command: str) -> tuple[str, ...]:
+    if not command or "\x00" in command:
+        raise ValueError("invalid uninstall command")
+    import os
+    if os.name != "nt":
+        # MemoryHost only. No native process can be launched on this platform.
+        import shlex
+        return tuple(arg.strip('"') for arg in shlex.split(command, posix=False))
+    import ctypes
+    from ctypes import wintypes
+    argc = ctypes.c_int()
+    parser = ctypes.windll.shell32.CommandLineToArgvW
+    parser.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int)]
+    parser.restype = ctypes.POINTER(wintypes.LPWSTR)
+    argv = parser(command, ctypes.byref(argc))
+    if not argv:
+        raise ValueError("could not parse uninstall command")
+    try:
+        return tuple(argv[i] for i in range(argc.value))
+    finally:
+        ctypes.windll.kernel32.LocalFree(ctypes.cast(argv, wintypes.HLOCAL))
+
+
 def path_key(path: str) -> str:
     """Comparison key of a path. Each character is lower-cased on its own, as NTFS compares names one character at
     a time. `str.casefold` would also equate `Straße` with `Strasse`, which are two different folders on disk."""
@@ -192,6 +215,25 @@ class PathSnapshot:
     deep: bool = False
     entry_count: int = 1
     target: str | None = None
+
+
+class ProgramChanged(OSError):
+    """The approved executable could not be re-established at launch."""
+
+
+@dataclass(frozen=True)
+class ApprovedProgram:
+    command: str
+    argv: tuple[str, ...]
+    snapshot: PathSnapshot
+
+    def verify(self, host: Host) -> None:
+        try:
+            current = host.path_snapshot(self.argv[0])
+        except (OSError, ValueError) as exc:
+            raise ProgramChanged("cannot recheck approved program") from exc
+        if current != self.snapshot:
+            raise ProgramChanged("approved program changed")
 
 
 @dataclass(frozen=True)
@@ -673,6 +715,9 @@ class Host(Protocol):
     # --- changes (executor only, after the gate and approval) ---
     def move_to_recovery(self, path: str, job_id: str) -> MoveRecord: ...
     def delete_registry_value(self, key: str, name: str, job_id: str) -> MoveRecord: ...
+    def run_approved_uninstaller(self, program: ApprovedProgram, timeout_s: int, *,
+                                 on_event: Callable[..., None] | None = None,
+                                 target_removed: Callable[[], bool] | None = None) -> UninstallerResult: ...
     def run_uninstaller(self, command: str, timeout_s: int, *,
                         on_event: Callable[..., None] | None = None,
                         target_removed: Callable[[], bool] | None = None) -> UninstallerResult: ...

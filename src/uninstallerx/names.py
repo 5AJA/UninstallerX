@@ -86,6 +86,18 @@ def literal_key(text: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", first_line(text or "")).casefold().split())
 
 
+def product_folder(entry: str, names: set[str]) -> bool:
+    """Match a whole product name, optionally followed by a known data role.
+
+    Do not use label() here. It discards arbitrary trailing parentheticals.
+    """
+    if UNSAFE.search(entry):
+        return False
+    value = re.sub(r"[\s._-]+", "", unicodedata.normalize("NFKC", entry).casefold())
+    roles = {"", "portable", "data", "cache", "log", "updatelog", "temp", "settings", "x64", "x86"}
+    return any(len(n) >= 3 and value.startswith(n) and value[len(n):] in roles for n in names)
+
+
 def related(entry_name: str, names: set[str]) -> bool:
     """True when a file or folder name evidently belongs to an app with the given (compact) names:
     equal, or the name followed by a separator-delimited suffix (`OrbitStudio-update.log`, `DemoMemoPortable`)."""

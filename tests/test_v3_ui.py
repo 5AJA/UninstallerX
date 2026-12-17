@@ -175,7 +175,8 @@ class WindowProgressTests(unittest.TestCase):
                 def fake_run_once(_request, _approver, *, reviewer, **_kwargs):
                     seen["returned"] = reviewer(ReviewRequest("Review", items))
                     return {"status": "incomplete_cleanup", "method": "test",
-                            "actions": [], "notes": []}
+                            "job_id": "job-test", "audit_head": "a" * 64, "audit_finalized": True,
+                            "report_saved": True, "actions": [], "notes": []}
 
                 def make_root(*args, **kwargs):
                     root = real_tk(*args, **kwargs)
@@ -219,7 +220,11 @@ class WindowProgressTests(unittest.TestCase):
                         root.after(100, inspect_done)
 
                     def inspect_done():
-                        if seen["returned"] != "pending":
+                        button = find_button("Copy audit receipt")
+                        if seen["returned"] != "pending" and str(button.cget("state")) == "normal":
+                            with patch.object(root, "clipboard_clear"), patch.object(root, "clipboard_append") as copy:
+                                button.invoke()
+                                seen["receipt"] = copy.call_args.args[0]
                             root.destroy()
                         else:
                             root.after(100, inspect_done)
@@ -231,6 +236,7 @@ class WindowProgressTests(unittest.TestCase):
                 with patch("tkinter.Tk", side_effect=make_root), patch.object(
                         app, "run_once", side_effect=fake_run_once):
                     app.ui()
+                self.assertEqual(seen.get("receipt"), "job-test --expected-head " + "a" * 64)
                 self.assertTrue(seen["ready"])
                 self.assertEqual(seen["mark"], "Blocked")
                 self.assertIn(f"{expected_selected} of {expected_selected} selected", seen["count"])

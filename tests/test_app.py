@@ -54,7 +54,7 @@ class AppTests(unittest.TestCase):
         with patch("uninstallerx.app.audit_check", return_value={"intact": True}) as check:
             with redirect_stdout(io.StringIO()):
                 app.main(["audit", "job-packaged", "--root", str(self.root)])
-        check.assert_called_once_with("job-packaged", self.root)
+        check.assert_called_once_with("job-packaged", self.root, expected_head=None)
 
     def test_apply_blocks_exact_name_before_removal_when_model_is_missing(self):
         (self.root / "docs").mkdir()
@@ -304,6 +304,23 @@ class AppTests(unittest.TestCase):
         self.assertEqual(rows[-1]["status"], "removed")
         self.assertEqual(len(rows[-1]["report_sha256"]), 64)
         self.assertTrue(app.audit_check(report["job_id"], self.root)["intact"])
+
+    def test_separately_kept_audit_receipt(self):
+        report, _ = self._run_installed_chrome()
+        job, head = report["job_id"], report["audit_head"]
+        self.assertEqual(app.audit_check(job, self.root)["verification"], "consistent")
+        self.assertIn(app.audit_receipt(report), app.describe(report))
+        self.assertIsNone(app.audit_receipt(report | {"report_saved": False}))
+        self.assertIsNone(app.audit_receipt(report | {"audit_finalized": False}))
+        with redirect_stdout(io.StringIO()) as output:
+            app.main(["audit", *app.audit_receipt(report).split(), "--root", str(self.root)])
+        self.assertEqual(json.loads(output.getvalue())["verification"], "verified")
+        for wrong in ("0" * 64, head[:-1], ""):
+            result = app.audit_check(job, self.root, expected_head=wrong)
+            self.assertFalse(result["intact"])
+            self.assertEqual(result["verification"], "failed")
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            app.main(["audit", job, "--root", str(self.root), "--expected-head", "0" * 64])
 
     def test_audit_check_rejects_changed_status_and_action_with_same_head(self):
         report, _rows = self._run_installed_chrome()

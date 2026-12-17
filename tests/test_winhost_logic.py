@@ -145,6 +145,22 @@ class WinHostLogic(unittest.TestCase):
             raise
 
     # ---------------------------------------------------------------- registry reads
+    @unittest.skipUnless(os.name == "nt", "requires Windows sharing modes")
+    def test_approved_program_guard_releases_files_before_monitoring(self):
+        from uninstallerx.hostapi import ApprovedProgram
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test.dat"
+            path.write_bytes(b"test data")
+            program = ApprovedProgram(str(path), (str(path),), self.host.path_snapshot(str(path)))
+            with self.host._pin_program(program):
+                self.assertEqual(path.read_bytes(), b"test data")
+                with self.assertRaises(PermissionError):
+                    with path.open("ab"):
+                        pass
+            with path.open("ab") as stream:
+                stream.write(b"more")
+
     def test_uninstall_records_cover_hives_and_views_and_skip_noise(self):
         w = self.winreg
         w.add("HKLM", 512, UN + r"\Google Chrome", {"DisplayName": ("Google Chrome", 1), "Publisher": ("Google LLC", 1),

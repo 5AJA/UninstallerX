@@ -132,6 +132,7 @@ class V3Pipeline(Pipeline):
             error_category = None
         audit.write("model_investigation", stage=stage, result_type=result.get("type"),
                     error_category=error_category, telemetry=telemetry,
+                    offered=result.get("offered", []),
                     selected_ids=[o.get("id") for o in result.get("selected", [])] if stage == "finish" else [])
         self._emit("model", stage=stage, result_type=result.get("type"), error_category=error_category)
 
@@ -411,6 +412,8 @@ class V3Pipeline(Pipeline):
                    "approved": item.id in approved, "executed": False, "error": None, "recoverable": False}
             report["actions"].append(row)
             if item.id not in approved:
+                if item.allowed and not any(self._covers(observations[i], obs) for i in approved):
+                    report["investigation"].setdefault("declined_paths", []).append(item.target)
                 continue
             covering = next((p for p in completed_parents if self._covers(p, obs)), None)
             if covering is not None:
@@ -561,7 +564,7 @@ class V3Pipeline(Pipeline):
         report["recoverable"] = False
         report["investigation"] = {"observed": 0, "selected": 0, "selected_ids": [], "uncertain_ids": [],
                                    "limited": [], "errors": [], "scanned_entries": 0, "scanned_roots": {},
-                                   "appdata_anchors": [], "unresolved_paths": [],
+                                   "appdata_anchors": [], "unresolved_paths": [], "declined_paths": [],
                                    "candidates_total": 0, "candidates_deferred": 0,
                                    "candidates_ineligible": 0, "candidates_covered": 0,
                                    "deferred_paths": [], "uncertain_paths": [],
@@ -748,6 +751,9 @@ class V3Pipeline(Pipeline):
             except (OSError, ValueError):
                 investigation["unresolved_paths"].append(path)
                 investigation["errors"].append(f"cannot verify installer-file cleanup: {safe_text(path, 100)}")
+        declined = set(investigation["declined_paths"])
+        investigation["unresolved_paths"] = list(dict.fromkeys(
+            p for p in investigation["unresolved_paths"] if p not in declined))
         if investigation["unresolved_paths"]:
             report["notes"].append(
                 f"{len(investigation['unresolved_paths'])} observed possible leftover(s) remain: "

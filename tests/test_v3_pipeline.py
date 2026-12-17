@@ -143,6 +143,89 @@ def run_job_with_audit(host, model, *, limits=None):
 
 
 class V3PipelineTests(unittest.TestCase):
+    def test_approval_binds_program_digest_and_identity(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        for field, changed in (("digest", "1" * 64), ("identity", (10, 20))):
+            host, exe, *_ = installed_host()
+            command = host.uninstall_records()[0].values["UninstallString"]
+            path = command.strip('"')
+            original = host.path_snapshot(path)
+            snapshots = host.path_snapshot
+            approved = False
+
+            def approve(request):
+                nonlocal approved
+                self.assertIn(original.digest, request.display)
+                approved = True
+                return True
+
+            def current(target, **kwargs):
+                if approved and target == path:
+                    return replace(original, **{field: changed})
+                return snapshots(target, **kwargs)
+
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(host, "path_snapshot", side_effect=current):
+                audit = Path(folder) / "audit.jsonl"
+                report = V3Pipeline(InvestigatingChooser()).run("remove Orbit Studio", host, approve, audit, "job")
+                self.assertTrue(approved)
+                self.assertEqual(report["alerts"][0]["id"], "UX-APPROVAL-TARGET-CHANGED")
+                self.assertFalse(any(row["op"] == "run" for row in host.operations))
+                self.assertIsNotNone(host.stat(exe))
+                self.assertIn(original.digest, audit.read_text(encoding="utf-8"))
+
+    def test_failure_to_confirm_program_at_launch_stops_before_host_change(self):
+        from unittest.mock import patch
+        from uninstallerx.hostapi import ProgramChanged
+        host, *_ = installed_host()
+        with patch.object(host, "run_approved_uninstaller", side_effect=ProgramChanged()):
+            report, events, intact = run_job_with_audit(host, InvestigatingChooser())
+        self.assertTrue(intact)
+        self.assertTrue(any(e["event"] == "recheck_failed" for e in events))
+        self.assertEqual(report["alerts"][0]["id"], "UX-APPROVAL-TARGET-CHANGED")
+        self.assertFalse(report["actions"][0]["executed"])
+
+    def test_shared_model_pages_do_not_include_memo_text_or_foreign_appdata(self):
+        host, *_ = installed_host()
+        root = host.known_folders()["APPDATA"]
+        owned = root + r"\OrbitStudio"
+        foreign = root + r"\OtherProduct\cache.dat"
+        unrelated = root + r"\OrbitStudio-Research"
+        host.add_file(owned + r"\memo.txt", "Orbit Studio private memo body")
+        host.add_file(foreign, "application: Orbit Studio" + " " * 4500 + "owner: OtherProduct")
+        host.add_file(unrelated + r"\data.txt", "Other product data")
+        pages = []
+
+        class Recording(InvestigatingChooser):
+            def investigate_step(self, prompt, payload, **kwargs):
+                pages.append(payload)
+                return super().investigate_step(prompt, payload, **kwargs)
+
+        report, events, intact = run_job_with_audit(host, Recording(("OrbitStudio", "OtherProduct")))
+        self.assertTrue(intact)
+        self.assertIsNone(host.stat(owned))
+        self.assertIsNotNone(host.stat(foreign))
+        self.assertIsNotNone(host.stat(unrelated))
+        self.assertNotIn(unrelated, report["investigation"]["appdata_anchors"])
+        for text in ("private memo body", "OtherProduct", "OrbitStudio-Research"):
+            self.assertNotIn(text, str(pages))
+        offered = [o for e in events if e["event"] == "model_investigation" for o in e.get("offered", [])]
+        self.assertTrue(any(o["coverage"] == "partial" and o["clues"] for o in offered))
+        self.assertNotIn("private memo body", str(events))
+
+    def test_declined_folder_is_not_an_unresolved_scan(self):
+        host, *_ = installed_host()
+        folder = host.known_folders()["APPDATA"] + r"\OrbitStudio"
+        host.add_file(folder + r"\data.dat", "app data")
+        report, intact = run_job(host, InvestigatingChooser(("OrbitStudio",)), reviewer=lambda req: set())
+        self.assertTrue(intact)
+        self.assertIsNotNone(host.stat(folder))
+        self.assertIn(folder, report["investigation"]["declined_paths"])
+        self.assertNotIn(folder, report["investigation"]["unresolved_paths"])
+        self.assertEqual(report["status"], "incomplete_cleanup")
+
     def test_portable_primary_removes_the_app_folder_as_one_reviewed_target(self):
         host = MemoryHost()
         outer = r"C:\Users\fixture\Desktop\RegistryExplorer"

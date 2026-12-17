@@ -5,6 +5,7 @@ import ctypes
 import subprocess
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,7 +136,7 @@ def _launch(kernel: ctypes.WinDLL, job: int, command: tuple[str, ...], cwd: Path
 
 def run_vendor(command: tuple[str, ...], *, cwd: Path, closing: Event,
                on_event: Callable[..., None], target_removed: Callable[[], bool] | None = None,
-               timeout: float = 600) -> VendorRun:
+               timeout: float = 600, launch_guard=None) -> VendorRun:
     """Observe the approved command and its Windows job without terminating it."""
     if not command or not Path(command[0]).is_absolute():
         raise ValueError("The uninstaller executable path must be absolute.")
@@ -150,7 +151,8 @@ def run_vendor(command: tuple[str, ...], *, cwd: Path, closing: Event,
         if not kernel.SetInformationJobObject(job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits),
                                               ctypes.sizeof(limits)):
             raise ctypes.WinError(ctypes.get_last_error())
-        process = _launch(kernel, job, command, cwd, closing)
+        with launch_guard if launch_guard is not None else nullcontext():
+            process = _launch(kernel, job, command, cwd, closing)
         if not process.hProcess:
             return VendorRun(None, state="cancelled")
         kernel.CloseHandle(process.hThread)

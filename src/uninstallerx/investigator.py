@@ -20,7 +20,7 @@ from .gate import Action, AppContext, Gate, RESIDUAL_ROOTS, MAX_CHANGES, PERMANE
 from .hostapi import (MAX_ZIP_HASH_BYTES, MAX_ZIP_MEMBER_BYTES, Host, is_within, name_of, norm_path,
                       parent, path_key)
 from .model import ModelError
-from .names import compact, distribution_name_match, related, reserved_entry, same_vendor, vendor_matches
+from .names import compact, distribution_name_match, product_folder, related, reserved_entry, same_vendor, vendor_matches
 
 
 READ_PROMPT = (
@@ -81,6 +81,8 @@ class Observation:
     model_evidence: tuple[str, ...] = ()
     review_evidence: tuple[str, ...] = ()
     direct_content: bool = False
+    cache_checked: bool = False
+    cache_verified: bool = False
     # A bounded child of a model-selected app-data folder. The model's decision
     # covers this child, but the gate must still verify the parent and the child.
     source_parent_id: str | None = None
@@ -292,6 +294,9 @@ class ResidualInvestigator:
                     continue
                 if self.gate._protected(item.path) or reserved_entry([name]):
                     continue
+                if item.kind == "dir" and any(path_key(item.path) == path_key(other)
+                                              for other in self.gate.residual_roots.values()):
+                    continue
                 if item.kind == "dir":
                     queue.append((item.path, depth + 1))
                 elif item.kind == "file":
@@ -307,7 +312,8 @@ class ResidualInvestigator:
         self._root_counts[key] = count
 
     def _scan_paths(self) -> None:
-        for key, root in self.gate.residual_roots.items():
+        # Nested roots (especially Temp) own their observations.
+        for key, root in sorted(self.gate.residual_roots.items(), key=lambda kv: -len(kv[1])):
             self._scan_root(key, root)
         if self.ctx.candidate.kind == "portable" and self.ctx.candidate.exe:
             origin = parent(self.ctx.candidate.exe)
@@ -324,10 +330,7 @@ class ResidualInvestigator:
         if not root or not is_within(obs.target, root) or path_key(obs.target) == path_key(root):
             return False
         rel = norm_path(obs.target)[len(norm_path(root)):].strip("\\").split("\\")
-        if len(rel) == 1:
-            return related(rel[0], self.ctx.names)
-        return (len(rel) == 2 and vendor_matches(rel[0], self.ctx.publisher)
-                and related(rel[1], self.ctx.vendor_names))
+        return len(rel) <= 2 and self.gate.appdata_product(rel, self.ctx) == len(rel)
 
     def _temp_role_path(self, path: str) -> bool:
         """Find a direct Temp folder with a product alias and residual role.
@@ -371,7 +374,7 @@ class ResidualInvestigator:
             if not appdata and not temp_role:
                 continue
             if appdata:
-                self._add_evidence(obs, "app_data_anchor", "exact product folder in an app-data location")
+                self._add_evidence(obs, "app_data_anchor", "product name or recognized data role at an app-data root")
             if temp_role:
                 self._add_evidence(obs, "temp_role_name", "product alias and temporary-data role in Temp")
             if self._excerpts < self.limits.excerpts:
@@ -856,9 +859,23 @@ class ResidualInvestigator:
                            "candidate_kind": kind})
 
     def _summary(self, obs: Observation) -> dict:
+        clues = []
+        for eid in self._best_evidence(obs):
+            evidence = self.evidence[eid]
+            text = evidence.text[:220]
+            # Keep arbitrary memo text out of shared read/decision pages.
+            if evidence.kind in ("content", "excerpt", "child_excerpt"):
+                if obs.cache_verified:
+                    text = "Complete cache record matches this application and publisher."
+                elif obs.direct_content:
+                    text = "Explicit app ownership marker in the excerpt. Other content may be unseen."
+                else:
+                    text = "Product mention only. Excerpt is incomplete."
+            clues.append({"id": eid, "kind": evidence.kind, "text": text})
         return {"id": obs.id, "kind": obs.kind, "path": safe_text(obs.target, 150),
-                "clues": [{"id": eid, "kind": self.evidence[eid].kind,
-                           "text": self.evidence[eid].text[:220]} for eid in self._best_evidence(obs)]}
+                "coverage": ("complete_record" if obs.cache_verified else
+                             "partial" if obs.kind == "file" else "metadata"),
+                "clues": clues}
 
     def _best_evidence(self, obs: Observation) -> list[str]:
         priority = {"content": 0, "excerpt": 0, "child_excerpt": 0,
@@ -873,7 +890,8 @@ class ResidualInvestigator:
                      "temp_role_name": 1,
                     "registry_key": 2, "discovery": 3,
                     "additional_clue": 4}
-        return sorted(obs.evidence_ids, key=lambda eid: priority.get(self.evidence[eid].kind, 5))[:4]
+        own = (eid for eid in obs.evidence_ids if self.evidence[eid].owner_id == obs.id)
+        return sorted(own, key=lambda eid: priority.get(self.evidence[eid].kind, 5))[:4]
 
     def _identity_view(self) -> dict:
         return {"request": safe_text(self.request, 160),
@@ -964,11 +982,17 @@ class ResidualInvestigator:
                             getattr(self.model, "timeout_s", 120.0))
         self.progress({"kind": "model_wait", "stage": operation, "state": "started",
                        "call": call_number, "timeout_s": timeout_s})
+        shown = list(payload.get("candidates", []))
+        shown.extend(item["candidate"] for item in payload.get("available_reads", []))
+        if "candidate" in payload:
+            shown.append(payload["candidate"])
+        offered = [{"id": item["id"], "coverage": item["coverage"],
+                    "clues": {c["id"]: c["kind"] for c in item["clues"]}} for item in shown]
         try:
             response = self.model.investigate_step(
                 prompt, payload, read_ids=list(actions or {}),
                 candidate_ids=[o.id for o in candidates or []],
-                evidence_ids=[eid for o in candidates or [] for eid in o.evidence_ids],
+                evidence_ids=[eid for o in candidates or [] for eid in self._best_evidence(o)],
                 operation=operation)
         except ModelError as exc:
             self.progress({"kind": "model_wait", "stage": operation, "state": "failed",
@@ -977,7 +1001,7 @@ class ResidualInvestigator:
             # A failed model response still consumed a call, elapsed time, and
             # possibly tokens. Record the attempt without retaining raw output.
             self.model_calls += 1
-            self.on_model(operation, {"type": "error", "error_type": "ModelError",
+            self.on_model(operation, {"type": "error", "offered": offered, "error_type": "ModelError",
                                       "error_category": exc.code})
             self.check_deadline()
             raise
@@ -989,7 +1013,7 @@ class ResidualInvestigator:
         self.progress({"kind": "model_wait", "stage": operation, "state": "finished",
                        "call": call_number, "elapsed_s": round(time.monotonic() - began, 3)})
         self.model_calls += 1
-        self.on_model(operation, response)
+        self.on_model(operation, {**response, "offered": offered})
         self.check_deadline()
         return response
 
@@ -1051,10 +1075,7 @@ class ResidualInvestigator:
                         getattr(obs.snapshot, "subkeys", None) is not None and
                         not obs.snapshot.values and not obs.snapshot.subkeys)
             return True
-        if obs.kind == "dir" and self._temp_role_dir(obs) and \
-                not related(name_of(obs.target), self.ctx.names) and not obs.direct_content:
-            return False
-        if obs.kind != "file" or obs.root not in RESIDUAL_ROOTS:
+        if obs.kind not in ("file", "dir") or obs.root not in RESIDUAL_ROOTS:
             return True
         if self.ctx.install_dir and is_within(obs.target, self.ctx.install_dir):
             return True
@@ -1065,7 +1086,23 @@ class ResidualInvestigator:
         if not root or not is_within(obs.target, root):
             return False
         relative = norm_path(obs.target)[len(norm_path(root)):].strip("\\").split("\\")
-        return obs.direct_content or any(related(part, self.ctx.names) for part in relative[:-1])
+        if obs.root == "TEMP":
+            return obs.direct_content or ((obs.kind == "dir" or len(relative) > 1)
+                                          and product_folder(relative[0], self.ctx.names))
+        if obs.kind == "dir":
+            return self._appdata_anchor(obs)
+        if self.gate.appdata_product(relative[:-1], self.ctx):
+            return True
+        if obs.source_stamp is None or not obs.direct_content:
+            return False
+        if not obs.cache_checked:
+            obs.cache_checked = True
+            size = obs.source_stamp.size
+            if 0 < size <= 4096 and self._content_bytes + size <= self.limits.content_bytes:
+                self._content_bytes += size
+                obs.cache_verified = self.gate.appdata_cache(
+                    obs.target, relative[:-1], obs.source_stamp, self.ctx)
+        return obs.cache_verified
 
     def _parent_safe_to_cover(self, obs: Observation) -> bool:
         """Collapse child candidates only when the parent can pass the gate.
@@ -1180,7 +1217,7 @@ class ResidualInvestigator:
             page_uncertain = list(response["uncertain_ids"])
             for row in response["selected"]:
                 obs = self.observations[row["id"]]
-                if not row["evidence_ids"] or not set(row["evidence_ids"]) <= set(obs.evidence_ids):
+                if not row["evidence_ids"] or not set(row["evidence_ids"]) <= set(self._best_evidence(obs)):
                     # The schema can restrict evidence to this page, but not to the
                     # particular candidate in a selected row. Reject that row only;
                     # a different, correctly cited row in the same response is safe.
@@ -1241,7 +1278,7 @@ class ResidualInvestigator:
                 continue
             rows = [row for row in response["selected"] if row["id"] == obs.id]
             if len(rows) != 1 or obs.id in response["uncertain_ids"] or not rows[0]["evidence_ids"] or \
-                    not set(rows[0]["evidence_ids"]) <= set(obs.evidence_ids):
+                    not set(rows[0]["evidence_ids"]) <= set(self._best_evidence(obs)):
                 self.errors.append(f"model cited another candidate's evidence for {obs.id}")
                 self._unresolved_citation_ids.add(obs.id)
                 continue
